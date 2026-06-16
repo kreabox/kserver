@@ -1,6 +1,6 @@
 services:
   reverse-proxy:
-    image: traefik:v2.10
+    image: traefik:v2.11
     container_name: dev-proxy
     command:
       - "--api.insecure=true"
@@ -38,7 +38,7 @@ services:
       - "traefik.http.services.test_local.loadbalancer.server.port=8001"
     networks:
       - dev_network
-    command: tail -f /dev/null
+    command: python app.py
 
   app-nest_local:
     build: ./engines/node

@@ -514,37 +514,50 @@ project_engine_summary() {
 }
 
 project_pick_ide() {
-    local selected=""
     local count
     count=$(installed_ide_count)
 
     if [ "$count" -le 0 ]; then
-        msg_error "Tidak ada IDE terdeteksi di sistem ini."
+        msg_error "Tidak ada IDE terdeteksi di sistem ini." >&2
         return 1
     fi
 
-    if [ "$count" -eq 1 ]; then
-        installed_ide_records | head -n 1 | cut -d'|' -f1
+    local -a ids=()
+    local -a labels=()
+    while IFS='|' read -r id label _kind _detect _launcher; do
+        if [ -n "$id" ]; then
+            ids+=("$id")
+            labels+=("$label")
+        fi
+    done <<EOF
+$(installed_ide_records)
+EOF
+
+    if [ "${#ids[@]}" -eq 1 ]; then
+        echo "${ids[0]}"
         return 0
     fi
 
-    echo ""
-    echo "Pilih IDE:"
-    installed_ide_records | while IFS='|' read -r id label _kind _detect _launcher; do
-        echo "  - $id | $label"
+    echo "" >&2
+    echo "Pilih IDE:" >&2
+    local i
+    for i in "${!ids[@]}"; do
+        echo "  [$((i+1))] ${labels[$i]}" >&2
     done
-    echo ""
-    read -p "Masukkan ID IDE (atau Enter untuk batal): " selected
-    if [ -z "$selected" ]; then
-        return 1
-    fi
+    echo "" >&2
 
-    local record
-    record=$(ide_record_for_choice "$selected") || {
-        msg_error "IDE '$selected' tidak terdeteksi atau tidak didukung."
-        return 1
-    }
-    echo "$record" | cut -d'|' -f1
+    local selected_num
+    while true; do
+        read -p "Masukkan pilihan [1-${#ids[@]}] (atau Enter untuk batal): " selected_num
+        if [ -z "$selected_num" ]; then
+            return 1
+        fi
+        if [[ "$selected_num" =~ ^[0-9]+$ ]] && [ "$selected_num" -ge 1 ] && [ "$selected_num" -le "${#ids[@]}" ]; then
+            echo "${ids[$((selected_num-1))]}"
+            return 0
+        fi
+        msg_error "Pilihan tidak valid." >&2
+    done
 }
 
 framework_json_query() {
@@ -796,7 +809,7 @@ generate_compose() {
     cat <<EOF > "${ABS_PATH}/docker-compose.yml"
 services:
   reverse-proxy:
-    image: traefik:v2.10
+    image: traefik:v2.11
     container_name: dev-proxy
     command:
       - "--api.insecure=true"
@@ -838,7 +851,7 @@ EOF
         VOLUME_PREFIX="kserver_${CLEAN_NAME}"
         TARGET_PORT=$PORT
         if [ "$ENGINE" == "php" ]; then TARGET_PORT="80"; fi
-        if [ -z "$START_COMMAND" ] && [ -n "$FRAMEWORK_RAW" ]; then
+        if [ -z "$START_COMMAND" ] && [ -n "$FRAMEWORK" ]; then
             START_COMMAND=$(start_command_for_project "$ENGINE" "$FRAMEWORK" "$PORT")
         fi
         
@@ -1820,6 +1833,45 @@ project_open_browser() {
     echo -e "\033[1;36m[i] URL : $route_url\033[0m"
 }
 
+project_logs() {
+    local domain="$1"
+
+    if [ -z "$domain" ]; then
+        project_list
+        echo ""
+        read -p "Masukkan Domain project yang ingin dilihat lognya (atau Enter untuk batal): " domain
+        if [ -z "$domain" ]; then return; fi
+        if [[ "$domain" == "q" || "$domain" == "Q" ]]; then return; fi
+    fi
+
+    local item
+    item=$(project_by_domain "$domain")
+    if [ -z "$item" ]; then
+        msg_error "Project '$domain' tidak ditemukan."
+        return 1
+    fi
+
+    local service
+    local active
+    service=$(service_name_from_domain "$domain")
+    active=$(echo "$item" | jq -r '.active // true')
+
+    if [ "$active" == "false" ]; then
+        msg_error "Project '$domain' sedang inactive. Aktifkan dulu project ini."
+        return 1
+    fi
+
+    local container_id
+    container_id=$($COMPOSE_CMD ps -q "$service" 2>/dev/null || true)
+    if [ -z "$container_id" ]; then
+        msg_warn "Container service '$service' belum berjalan."
+    fi
+
+    echo -e "\033[1;36m[i] Menampilkan live logs untuk '$domain' (Ctrl+C untuk keluar)...\033[0m"
+    echo ""
+    $COMPOSE_CMD logs -f --tail=100 "$service"
+}
+
 ide_list() {
     local found=false
 
@@ -2064,6 +2116,7 @@ interactive_mode() {
         menu_three_cols "$w" "[7] Toggle Aktif/Nonaktif" "[8] Hapus Project" ""
         draw_row "$w" "  \033[1;36mAksi Project\033[0m"
         menu_three_cols "$w" "[c] CLI Project" "[o] Buka Project di IDE" "[b] Buka Project di Browser"
+        menu_three_cols "$w" "[l] Live Logs Project" "" ""
         draw_row "$w" "  \033[1;36mSystem Tools\033[0m"
         menu_three_cols "$w" "[s] Sync /etc/hosts" "[e] Manajemen Engine" "[q] Keluar"
         draw_footer "$w"
@@ -2131,6 +2184,11 @@ interactive_mode() {
                 echo ""
                 pause_for_continue
                 ;;
+            l|L)
+                project_logs
+                echo ""
+                pause_for_continue
+                ;;
             s|S)
                 echo ""
                 sync_hosts
@@ -2161,6 +2219,7 @@ usage() {
     echo "  cli       Masuk CLI project: kserver cli <domain> [command...]"
     echo "  ide       Buka project di IDE: kserver ide <domain> [ide]"
     echo "  browse    Buka project di browser default: kserver browse <domain>"
+    echo "  logs      Lihat live logs project: kserver logs <domain>"
     echo "  add       Menambah project baru: kserver add <domain> <engine> <folder> <port> [framework]"
     echo "  toggle    Toggle aktif/non-aktif project: kserver toggle <domain>"
     echo "  delete    Menghapus project: kserver delete <domain> [--rm-folder]"
@@ -2218,6 +2277,14 @@ case "$ACTION" in
             exit 1
         fi
         project_open_browser "$BROWSER_DOMAIN" || exit $?
+        ;;
+    logs|log)
+        LOGS_DOMAIN="$2"
+        if [ -z "$LOGS_DOMAIN" ]; then
+            project_logs
+            exit $?
+        fi
+        project_logs "$LOGS_DOMAIN" || exit $?
         ;;
     ide|open)
         IDE_DOMAIN="$2"
