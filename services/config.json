@@ -1,0 +1,11 @@
+{
+  "nginx": {
+    "host": [
+      {
+        "domain": "test.local",
+        "workdir": "www_workdir/python/test_app",
+        "local_port": 8001
+      }
+    ]
+  }
+}

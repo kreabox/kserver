@@ -1,0 +1,10 @@
+http:
+  routers:
+  services:
+    test_local-router:
+      rule: "Host(`test.local`)"
+      service: "test_local-service"
+    test_local-service:
+      loadBalancer:
+        servers:
+          - url: "http://host.docker.internal:8001"

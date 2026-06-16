@@ -1,0 +1,358 @@
+#!/bin/bash
+
+# --- Color Theme & Formatting ---
+RESET='\033[0m'
+BOLD='\033[1m'
+DIM='\033[2m'
+
+C_PRIMARY='\033[38;5;39m'
+C_SUCCESS='\033[38;5;47m'
+C_WARN='\033[38;5;214m'
+C_ERROR='\033[38;5;196m'
+
+BOX_TOP="╭────────────────────────────────────────────────────────╮"
+BOX_MID="│"
+BOX_BOT="╰────────────────────────────────────────────────────────╯"
+
+CONFIG_FILE="services/config.json"
+ENGINE_CONFIG_FILE="engines/config.json"
+
+# --- Initialization ---
+if ! command -v jq &> /dev/null; then
+    echo -e "${C_ERROR}[✗] Error: 'jq' is required but not installed.${RESET}"
+    exit 1
+fi
+
+# Ensure engine config directory exists
+mkdir -p engines
+
+# --- UI Helpers ---
+function print_header() {
+    clear
+    echo -e "${C_PRIMARY}${BOLD}${BOX_TOP}${RESET}"
+    echo -e "${C_PRIMARY}${BOLD}${BOX_MID}                 K R E A B O X   S E R V E R            ${BOX_MID}${RESET}"
+    echo -e "${C_PRIMARY}${BOLD}${BOX_MID}               Dynamic Development Environment          ${BOX_MID}${RESET}"
+    echo -e "${C_PRIMARY}${BOLD}${BOX_BOT}${RESET}\n"
+}
+
+function print_status_bar() {
+    local active_count=$(jq '[.nginx.host[] | select(.active != false)] | length' $CONFIG_FILE 2>/dev/null || echo "0")
+    local total_count=$(jq '.nginx.host | length' $CONFIG_FILE 2>/dev/null || echo "0")
+    
+    local docker_status="${C_ERROR}STOPPED${RESET}"
+    if docker compose ps -q reverse-proxy >/dev/null 2>&1; then
+        if [ -n "$(docker compose ps -q reverse-proxy)" ]; then
+            docker_status="${C_SUCCESS}RUNNING${RESET}"
+        fi
+    fi
+
+    echo -e "${DIM} ┌─ System Status ────────────────────────────┐${RESET}"
+    echo -e "${DIM} │${RESET} Docker Engine : ${docker_status}                     "
+    echo -e "${DIM} │${RESET} Projects      : ${C_PRIMARY}${active_count}${RESET} Active / ${total_count} Total       "
+    echo -e "${DIM} └────────────────────────────────────────────┘${RESET}\n"
+}
+
+function msg_success() { echo -e "${C_SUCCESS}[✓] $1${RESET}"; }
+function msg_error()   { echo -e "${C_ERROR}[✗] $1${RESET}"; }
+function msg_info()    { echo -e "${C_PRIMARY}[i] $1${RESET}"; }
+function msg_warn()    { echo -e "${C_WARN}[!] $1${RESET}"; }
+function pause()       { echo ""; read -p "Press Enter to return to menu..." -s; }
+
+# --- Core Functions ---
+
+function sync_config_file() {
+    # Menyalin config.json dari services ke engines agar persisten dan sinkron
+    cp -f "$CONFIG_FILE" "$ENGINE_CONFIG_FILE"
+}
+
+function sync_hosts() {
+    msg_info "Syncing /etc/hosts..."
+    local DOMAINS=$(jq -r '.nginx.host[] | select(.active != false) | .domain' $CONFIG_FILE 2>/dev/null)
+    
+    local BLOCK_START="# --- KREABOX DYNAMIC HOSTS START ---"
+    local BLOCK_END="# --- KREABOX DYNAMIC HOSTS END ---"
+    
+    local TEMP_HOSTS=$(mktemp)
+    
+    awk -v start="$BLOCK_START" -v end="$BLOCK_END" '
+        $0 == start {skip=1; next}
+        $0 == end {skip=0; next}
+        !skip {print}
+    ' /etc/hosts > "$TEMP_HOSTS"
+    
+    echo "$BLOCK_START" >> "$TEMP_HOSTS"
+    for domain in $DOMAINS; do
+        if [ -n "$domain" ]; then
+            echo "127.0.0.1 $domain" >> "$TEMP_HOSTS"
+        fi
+    done
+    echo "$BLOCK_END" >> "$TEMP_HOSTS"
+    
+    msg_warn "Administrator privileges required to update /etc/hosts."
+    cat "$TEMP_HOSTS" | sudo tee /etc/hosts > /dev/null
+    rm "$TEMP_HOSTS"
+    
+    msg_success "/etc/hosts updated successfully!"
+}
+
+function prompt_sync_hosts() {
+    echo ""
+    read -p "$(echo -e ${C_WARN}"[?] Sync /etc/hosts to apply local domain changes? (y/N): "${RESET})" SYNC_ANS
+    if [[ "$SYNC_ANS" =~ ^[Yy]$ ]]; then
+        sync_hosts
+    fi
+}
+
+function generate_compose() {
+    msg_info "Generating docker-compose.yml based on active projects..."
+    
+    cat <<EOF > docker-compose.yml
+version: '3.8'
+
+services:
+  reverse-proxy:
+    image: traefik:v2.10
+    container_name: dev-proxy
+    command:
+      - "--api.insecure=true"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+    ports:
+      - "80:80"
+      - "8080:8080"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    networks:
+      - dev_network
+EOF
+
+    jq -c '.nginx.host[] | select(.active != false)' $CONFIG_FILE 2>/dev/null | while read -r item; do
+        DOMAIN=$(echo "$item" | jq -r '.domain')
+        WORKDIR=$(echo "$item" | jq -r '.workdir')
+        PORT=$(echo "$item" | jq -r '.local_port')
+        
+        if [ -z "$DOMAIN" ] || [ "$DOMAIN" == "null" ]; then continue; fi
+        
+        ENGINE=$(echo "$WORKDIR" | cut -d'/' -f2)
+        CLEAN_NAME=$(echo "$DOMAIN" | tr '.' '_')
+        
+        TARGET_PORT=$PORT
+        if [ "$ENGINE" == "php" ]; then
+            TARGET_PORT="80"
+        fi
+        
+        cat <<EOF >> docker-compose.yml
+
+  app-${CLEAN_NAME}:
+    build: ./engines/${ENGINE}
+    container_name: app-${CLEAN_NAME}
+    volumes:
+      - ./${WORKDIR}:/var/www/html
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.${CLEAN_NAME}.rule=Host(\`${DOMAIN}\`)"
+      - "traefik.http.services.${CLEAN_NAME}.loadbalancer.server.port=${TARGET_PORT}"
+    networks:
+      - dev_network
+EOF
+        if [ "$ENGINE" != "php" ]; then
+            cat <<EOF >> docker-compose.yml
+    command: tail -f /dev/null
+EOF
+        fi
+    done
+    
+    cat <<EOF >> docker-compose.yml
+
+networks:
+  dev_network:
+    driver: bridge
+EOF
+
+    msg_success "Docker Compose routing generated!"
+}
+
+function start_env() {
+    print_header
+    msg_info "Starting KServer Environment..."
+    generate_compose
+    docker compose up -d --remove-orphans
+    msg_success "Environment is UP and running."
+    pause
+}
+
+function stop_env() {
+    print_header
+    msg_warn "Stopping KServer Environment..."
+    docker compose down
+    msg_success "Environment is DOWN."
+    pause
+}
+
+function list_projects_quiet() {
+    echo -e "${BOLD}${C_PRIMARY}  %-25s %-30s %-8s %-10s${RESET}" "DOMAIN" "WORKDIR" "PORT" "STATUS"
+    echo -e "${DIM}  ─────────────────────────────────────────────────────────────────────────────${RESET}"
+    jq -r '.nginx.host[] | "\(.domain)|\(.workdir)|\(.local_port)|\(if .active == false then "Inactive" else "Active" end)"' $CONFIG_FILE 2>/dev/null | \
+    awk -F'|' -v success="${C_SUCCESS}" -v warn="${C_WARN}" -v reset="${RESET}" '
+    {
+        status_color = ($4 == "Active") ? success : warn;
+        printf "  %-25s %-30s %-8s %s%-10s%s\n", $1, $2, $3, status_color, $4, reset
+    }'
+    echo -e "${DIM}  ─────────────────────────────────────────────────────────────────────────────${RESET}\n"
+}
+
+function list_projects() {
+    print_header
+    echo -e "${BOLD}📋 Active & Inactive Projects${RESET}\n"
+    list_projects_quiet
+    pause
+}
+
+function add_project() {
+    print_header
+    echo -e "${BOLD}➕ Add New Project${RESET}\n"
+    
+    read -p "$(echo -e ${C_PRIMARY}"[?] Domain (e.g., myapp.local)  : "${RESET})" NEW_DOMAIN
+    if [ -z "$NEW_DOMAIN" ]; then msg_error "Domain cannot be empty."; pause; return; fi
+
+    echo -e "${C_PRIMARY}[?] Select Engine: ${RESET}"
+    local engines=("node" "php" "golang" "spring" "python")
+    select ENGINE in "${engines[@]}"; do
+        if [ -n "$ENGINE" ]; then break; fi
+    done
+    
+    read -p "$(echo -e ${C_PRIMARY}"[?] Project Folder Name        : "${RESET})" FOLDER_NAME
+    read -p "$(echo -e ${C_PRIMARY}"[?] Local Port (e.g., 8005)    : "${RESET})" NEW_PORT
+    
+    local WORKDIR="www_workdir/$ENGINE/$FOLDER_NAME"
+    mkdir -p "$WORKDIR"
+    msg_success "Created workspace directory: $WORKDIR"
+    
+    local tmp=$(mktemp)
+    jq --arg d "$NEW_DOMAIN" --arg w "$WORKDIR" --argjson p "$NEW_PORT" \
+       '.nginx.host += [{"domain": $d, "workdir": $w, "local_port": $p, "active": true}]' $CONFIG_FILE > "$tmp" && mv "$tmp" $CONFIG_FILE
+    sync_config_file
+    
+    msg_success "Project '$NEW_DOMAIN' added to configuration."
+    generate_compose
+    msg_info "Applying changes to Docker (auto-starting new container)..."
+    docker compose up -d --remove-orphans
+    prompt_sync_hosts
+    pause
+}
+
+function toggle_project() {
+    print_header
+    echo -e "${BOLD}🔄 Toggle Project Status${RESET}\n"
+    list_projects_quiet
+    read -p "$(echo -e ${C_PRIMARY}"[?] Enter Domain to toggle (or Enter to cancel): "${RESET})" TOGGLE_DOMAIN
+    
+    if [ -z "$TOGGLE_DOMAIN" ]; then return; fi
+    
+    local EXISTS=$(jq --arg d "$TOGGLE_DOMAIN" '.nginx.host[] | select(.domain == $d)' $CONFIG_FILE)
+    if [ -z "$EXISTS" ]; then
+        msg_error "Project '$TOGGLE_DOMAIN' not found."
+        pause; return
+    fi
+    
+    local tmp=$(mktemp)
+    jq --arg d "$TOGGLE_DOMAIN" '
+        .nginx.host |= map(if .domain == $d then 
+            .active = (if .active == false then true else false end) 
+        else . end)
+    ' $CONFIG_FILE > "$tmp" && mv "$tmp" $CONFIG_FILE
+    sync_config_file
+    
+    local CURRENT_STATUS=$(jq -r --arg d "$TOGGLE_DOMAIN" '.nginx.host[] | select(.domain == $d) | if .active == false then "Inactive" else "Active" end' $CONFIG_FILE)
+    
+    msg_success "Project '$TOGGLE_DOMAIN' is now ${BOLD}${CURRENT_STATUS}${RESET}."
+    generate_compose
+    msg_info "Syncing containers state..."
+    docker compose up -d --remove-orphans
+    prompt_sync_hosts
+    pause
+}
+
+function delete_project() {
+    print_header
+    echo -e "${BOLD}🗑️  Delete Project${RESET}\n"
+    list_projects_quiet
+    read -p "$(echo -e ${C_ERROR}"[?] Enter Domain to delete (or Enter to cancel): "${RESET})" DEL_DOMAIN
+    
+    if [ -z "$DEL_DOMAIN" ]; then return; fi
+    
+    local EXISTS=$(jq --arg d "$DEL_DOMAIN" '.nginx.host[] | select(.domain == $d)' $CONFIG_FILE)
+    if [ -z "$EXISTS" ]; then
+        msg_error "Project '$DEL_DOMAIN' not found."
+        pause; return
+    fi
+    
+    local WORKDIR=$(echo $EXISTS | jq -r '.workdir')
+    local tmp=$(mktemp)
+    jq --arg d "$DEL_DOMAIN" 'del(.nginx.host[] | select(.domain == $d))' $CONFIG_FILE > "$tmp" && mv "$tmp" $CONFIG_FILE
+    sync_config_file
+    
+    msg_success "Removed '$DEL_DOMAIN' from configuration."
+    
+    read -p "$(echo -e ${C_WARN}"[?] Delete the workspace folder '$WORKDIR'? (y/N): "${RESET})" DEL_DIR
+    if [[ "$DEL_DIR" =~ ^[Yy]$ ]]; then
+        rm -rf "$WORKDIR"
+        msg_success "Folder deleted."
+    else
+        msg_info "Folder kept."
+    fi
+    
+    generate_compose
+    msg_info "Removing container..."
+    docker compose up -d --remove-orphans
+    prompt_sync_hosts
+    pause
+}
+
+function reload_config() {
+    print_header
+    echo -e "${BOLD}⚙️  Reload & Apply Configuration${RESET}\n"
+    generate_compose
+    msg_info "Updating Docker Compose setup..."
+    docker compose up -d --remove-orphans
+    msg_success "Configuration fully applied."
+    prompt_sync_hosts
+    pause
+}
+
+# --- Main TUI Loop ---
+while true; do
+    print_header
+    print_status_bar
+    
+    echo -e "  ${BOLD}Environment Operations${RESET}"
+    echo -e "  ${C_PRIMARY}1.${RESET} ▶ Start Environment"
+    echo -e "  ${C_PRIMARY}2.${RESET} ⏹ Stop Environment"
+    echo ""
+    echo -e "  ${BOLD}Project Management${RESET}"
+    echo -e "  ${C_PRIMARY}3.${RESET} 📋 List Projects"
+    echo -e "  ${C_PRIMARY}4.${RESET} ➕ Add New Project"
+    echo -e "  ${C_PRIMARY}5.${RESET} 🔄 Toggle Project Status"
+    echo -e "  ${C_PRIMARY}6.${RESET} 🗑️  Delete Project"
+    echo ""
+    echo -e "  ${BOLD}System${RESET}"
+    echo -e "  ${C_PRIMARY}7.${RESET} ⚙️  Reload & Apply Configuration"
+    echo -e "  ${C_PRIMARY}8.${RESET} 🌐 Sync Local Domains (/etc/hosts)"
+    echo -e "  ${C_PRIMARY}9.${RESET} 🚪 Exit"
+    echo ""
+    read -p "$(echo -e ${BOLD}"  Select an option [1-9] ❯ "${RESET})" OPTION
+
+    case $OPTION in
+        1) start_env ;;
+        2) stop_env ;;
+        3) list_projects ;;
+        4) add_project ;;
+        5) toggle_project ;;
+        6) delete_project ;;
+        7) reload_config ;;
+        8) print_header; sync_hosts; pause ;;
+        9) clear; exit 0 ;;
+        *) msg_error "Invalid option."; pause ;;
+    esac
+done
