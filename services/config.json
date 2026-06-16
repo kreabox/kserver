@@ -1,10 +1,27 @@
 {
+  "engines": {
+    "node": true,
+    "php": true,
+    "golang": false,
+    "spring": false,
+    "python": true
+  },
   "nginx": {
     "host": [
       {
         "domain": "test.local",
         "workdir": "www_workdir/python/test_app",
-        "local_port": 8001
+        "local_port": 8001,
+        "active": true
+      },
+      {
+        "domain": "nest.local",
+        "workdir": "www_workdir/node/kreabox_nest",
+        "engine": "node",
+        "framework": "nestjs",
+        "start_command": "sh -c 'npm install && npm run dev'",
+        "local_port": 3000,
+        "active": true
       }
     ]
   }

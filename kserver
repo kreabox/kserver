@@ -1,77 +1,762 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# --- Color Theme & Formatting ---
-RESET='\033[0m'
-BOLD='\033[1m'
-DIM='\033[2m'
+ABS_PATH=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 
-C_PRIMARY='\033[38;5;39m'
-C_SUCCESS='\033[38;5;47m'
-C_WARN='\033[38;5;214m'
-C_ERROR='\033[38;5;196m'
+# Global Configurations
+COMPOSE_CMD="docker compose"
+CONFIG_FILE="${ABS_PATH}/services/config.json"
+ENGINE_CONFIG_FILE="${ABS_PATH}/engines/config.json"
+FRAMEWORK_CONFIG_FILE="${ABS_PATH}/engines/frameworks.json"
+GENERATOR_DIR="${ABS_PATH}/engines/generators"
 
-BOX_TOP="╭────────────────────────────────────────────────────────╮"
-BOX_MID="│"
-BOX_BOT="╰────────────────────────────────────────────────────────╯"
+# Branding & TUI Styling
+BRAND_TITLE="\033[1;36mKREABOX SERVER MANAGER\033[0m"
+BRAND_DESC="A lightweight, dynamic local development environment orchestrator using Docker and Traefik."
 
-CONFIG_FILE="services/config.json"
-ENGINE_CONFIG_FILE="engines/config.json"
+# 5x5 Brand Logo (Cyan Block)
+BRAND_LOGO=(
+    "\033[1;36m███\033[0m"
+    "\033[1;36m█ █\033[0m"
+    "\033[1;36m███\033[0m"
+    "\033[1;36m█ █\033[0m"
+    "\033[1;36m███\033[0m"
+)
 
-# --- Initialization ---
-if ! command -v jq &> /dev/null; then
-    echo -e "${C_ERROR}[✗] Error: 'jq' is required but not installed.${RESET}"
+# Check for required tools
+if ! command -v jq >/dev/null 2>&1; then
+    echo -e "\033[0;31mError: 'jq' is not installed. Please install jq first.\033[0m"
     exit 1
 fi
+mkdir -p "${ABS_PATH}/engines"
 
-# Ensure engine config directory exists
-mkdir -p engines
+# ==============================================================================
+# 1. UI DRAWING HELPERS
+# ==============================================================================
 
-# --- UI Helpers ---
-function print_header() {
-    clear
-    echo -e "${C_PRIMARY}${BOLD}${BOX_TOP}${RESET}"
-    echo -e "${C_PRIMARY}${BOLD}${BOX_MID}                 K R E A B O X   S E R V E R            ${BOX_MID}${RESET}"
-    echo -e "${C_PRIMARY}${BOLD}${BOX_MID}               Dynamic Development Environment          ${BOX_MID}${RESET}"
-    echo -e "${C_PRIMARY}${BOLD}${BOX_BOT}${RESET}\n"
+wrap_text() {
+    local text="$1"
+    local width="$2"
+    echo "$text" | fold -s -w "$width"
 }
 
-function print_status_bar() {
-    local active_count=$(jq '[.nginx.host[] | select(.active != false)] | length' $CONFIG_FILE 2>/dev/null || echo "0")
-    local total_count=$(jq '.nginx.host | length' $CONFIG_FILE 2>/dev/null || echo "0")
+get_width() {
+    local cols
+    cols=$(tput cols 2>/dev/null || echo 80)
+    if [ "$cols" -lt 80 ]; then
+        echo 80
+    elif [ "$cols" -gt 120 ]; then
+        echo 120
+    else
+        echo "$cols"
+    fi
+}
+
+draw_main_header() {
+    local width=$1
+    local custom_title="$2"
+    local title=${custom_title:-$BRAND_TITLE}
+    local line=""
+    local idx
+    for ((idx=0; idx<width-2; idx++)); do line="${line}─"; done
     
-    local docker_status="${C_ERROR}STOPPED${RESET}"
-    if docker compose ps -q reverse-proxy >/dev/null 2>&1; then
-        if [ -n "$(docker compose ps -q reverse-proxy)" ]; then
-            docker_status="${C_SUCCESS}RUNNING${RESET}"
+    echo -e "\033[38;5;248m╭${line}╮\033[0m"
+    
+    local content_rows=()
+    content_rows+=("$title")
+    
+    local sep=""
+    local sep_idx
+    for ((sep_idx=0; sep_idx<20; sep_idx++)); do sep="${sep}─"; done
+    content_rows+=("\033[38;5;248m${sep}\033[0m")
+    
+    local desc_width=$((width - 12))
+    while read -r l; do
+        content_rows+=("\033[0;37m$l\033[0m")
+    done < <(wrap_text "$BRAND_DESC" "$desc_width")
+    
+    local row_idx=0
+    while [ $row_idx -lt ${#content_rows[@]} ] || [ $row_idx -lt 5 ]; do
+        local logo_line="   "
+        if [ $row_idx -lt 5 ]; then
+            logo_line="${BRAND_LOGO[$row_idx]}"
         fi
+        
+        local text_content=" "
+        if [ $row_idx -lt ${#content_rows[@]} ]; then
+            text_content="${content_rows[$row_idx]}"
+        fi
+        
+        local text_content_raw=$(echo -e "$text_content" | sed $'s/\e\\[[0-9;]*[a-zA-Z]//g')
+        local len=${#text_content_raw}
+        local pad=$((width - 4 - 3 - len))
+        if [ $pad -lt 0 ]; then pad=0; fi
+        
+        local padding=""
+        local pad_idx
+        for ((pad_idx=0; pad_idx<pad; pad_idx++)); do padding="${padding} "; done
+        
+        echo -e "\033[38;5;248m│\033[0m ${logo_line}  ${text_content}${padding} \033[38;5;248m│\033[0m"
+        ((row_idx++))
+    done
+    
+    echo -e "\033[38;5;248m╰${line}╯\033[0m"
+}
+
+draw_header() {
+    local width=$1
+    local title="$2"
+    local line=""
+    local idx
+    for ((idx=0; idx<width-2; idx++)); do line="${line}─"; done
+    echo -e "\033[38;5;248m╭${line}╮\033[0m"
+    
+    local title_clean=$(echo -e "$title" | sed $'s/\e\\[[0-9;]*[a-zA-Z]//g')
+    local title_len=${#title_clean}
+    local pad_total=$((width - 4 - title_len))
+    local pad_left=$((pad_total / 2))
+    local pad_right=$((pad_total - pad_left))
+    
+    local padding_left=""
+    local left_idx
+    for ((left_idx=0; left_idx<pad_left; left_idx++)); do padding_left="${padding_left} "; done
+    local padding_right=""
+    local right_idx
+    for ((right_idx=0; right_idx<pad_right; right_idx++)); do padding_right="${padding_right} "; done
+    
+    echo -e "\033[38;5;248m│\033[0m${padding_left}${title}${padding_right}\033[38;5;248m │\033[0m"
+}
+
+draw_sep() {
+    local width=$1
+    local line=""
+    local idx
+    for ((idx=0; idx<width-2; idx++)); do line="${line}─"; done
+    echo -e "\033[38;5;248m├${line}┤\033[0m"
+}
+
+draw_footer() {
+    local width=$1
+    local line=""
+    local idx
+    for ((idx=0; idx<width-2; idx++)); do line="${line}─"; done
+    echo -e "\033[38;5;248m╰${line}╯\033[0m"
+}
+
+draw_row() {
+    local width=$1
+    local text="$2"
+    local clean_text=$(echo -e "$text" | sed $'s/\e\\[[0-9;]*[a-zA-Z]//g')
+    local len=${#clean_text}
+    local max_len=$((width - 4))
+    
+    if [ $len -gt $max_len ]; then
+        if [[ "$text" == *"\033"* || "$text" == *"\e"* || "$text" == *$'\e'* ]]; then
+            local trunc_len=$((width - 7))
+            echo -e "\033[38;5;248m│\033[0m ${text:0:$trunc_len}... \033[38;5;248m│\033[0m"
+        else
+            while read -r line; do
+                local l_clean=$(echo -e "$line" | sed $'s/\e\\[[0-9;]*[a-zA-Z]//g')
+                local l_len=${#l_clean}
+                local pad=$((max_len - l_len))
+                local padding=""
+                local pad_idx
+                for ((pad_idx=0; pad_idx<pad; pad_idx++)); do padding="${padding} "; done
+                echo -e "\033[38;5;248m│\033[0m ${line}${padding} \033[38;5;248m│\033[0m"
+            done < <(wrap_text "$text" "$max_len")
+        fi
+    else
+        local pad=$((width - 4 - len))
+        local padding=""
+        local pad_idx
+        for ((pad_idx=0; pad_idx<pad; pad_idx++)); do padding="${padding} "; done
+        echo -e "\033[38;5;248m│\033[0m ${text}${padding} \033[38;5;248m│\033[0m"
+    fi
+}
+
+menu_three_cols() {
+    local width="$1"
+    local col1="$2"
+    local col2="$3"
+    local col3="$4"
+    local inner_width=$((width - 4))
+    local col_width=$((inner_width / 3))
+    local last_width=$((inner_width - (col_width * 2)))
+    if [ "$col_width" -lt 1 ]; then col_width=1; fi
+    if [ "$last_width" -lt 1 ]; then last_width=1; fi
+
+    local line
+    line=$(printf "%-${col_width}s%-${col_width}s%-${last_width}s" "$col1" "$col2" "$col3")
+    draw_row "$width" "$line"
+}
+
+msg_success() { echo -e "\033[1;32m[✔] $1\033[0m"; }
+msg_error()   { echo -e "\033[1;31m[✖] $1\033[0m"; }
+msg_info()    { echo -e "\033[1;36m[i] $1\033[0m"; }
+msg_warn()    { echo -e "\033[1;33m[!] $1\033[0m"; }
+
+pause_for_continue() {
+    echo ""
+    read -r -p "Tekan Enter untuk kembali..." _
+}
+
+bool_text() {
+    if [ "$1" == "true" ]; then
+        echo "$2"
+    else
+        echo "$3"
+    fi
+}
+
+SUPPORTED_ENGINES=("node" "php" "golang" "spring" "python")
+
+engine_language() {
+    case "$1" in
+        node) echo "JavaScript / Node.js" ;;
+        php) echo "PHP" ;;
+        golang) echo "Go / Golang" ;;
+        spring) echo "Java / Spring" ;;
+        python) echo "Python" ;;
+        *) echo "Unknown" ;;
+    esac
+}
+
+engine_name() {
+    case "$1" in
+        node) echo "Node" ;;
+        php) echo "PHP" ;;
+        golang) echo "Golang" ;;
+        spring) echo "Spring" ;;
+        python) echo "Python" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+is_supported_engine() {
+    local engine="$1"
+    local supported
+    for supported in "${SUPPORTED_ENGINES[@]}"; do
+        if [ "$supported" == "$engine" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+engine_from_workdir() {
+    local workdir="$1"
+    local engine
+    engine=$(echo "$workdir" | cut -d'/' -f2)
+    if [ -z "$engine" ] || [ "$engine" == "$workdir" ]; then
+        echo "unknown"
+    else
+        echo "$engine"
+    fi
+}
+
+service_name_from_domain() {
+    local domain="$1"
+    echo "app-$(echo "$domain" | tr '.' '_')"
+}
+
+project_services_for_engine() {
+    local engine="$1"
+    jq -r --arg eng "$engine" '
+        .nginx.host[]? |
+        select((.engine // ((.workdir // "") | split("/")[1]) // "unknown") == $eng) |
+        select(.active != false) |
+        .domain
+    ' "$CONFIG_FILE" 2>/dev/null | while read -r domain; do
+        if [ -n "$domain" ] && [ "$domain" != "null" ]; then
+            service_name_from_domain "$domain"
+        fi
+    done
+}
+
+project_count_for_engine() {
+    local engine="$1"
+    jq -r --arg eng "$engine" '
+        [
+            .nginx.host[]? |
+            select((.engine // ((.workdir // "") | split("/")[1]) // "unknown") == $eng) |
+            select(.active != false)
+        ] | length
+    ' "$CONFIG_FILE" 2>/dev/null
+}
+
+project_by_domain() {
+    local domain="$1"
+    jq -c --arg d "$domain" '.nginx.host[]? | select(.domain == $d)' "$CONFIG_FILE" 2>/dev/null
+}
+
+project_engine_from_item() {
+    local item="$1"
+    local engine
+    local workdir
+    engine=$(echo "$item" | jq -r '.engine // empty')
+    if [ -n "$engine" ] && [ "$engine" != "null" ]; then
+        echo "$engine"
+        return
     fi
 
-    echo -e "${DIM} ┌─ System Status ────────────────────────────┐${RESET}"
-    echo -e "${DIM} │${RESET} Docker Engine : ${docker_status}                     "
-    echo -e "${DIM} │${RESET} Projects      : ${C_PRIMARY}${active_count}${RESET} Active / ${total_count} Total       "
-    echo -e "${DIM} └────────────────────────────────────────────┘${RESET}\n"
+    workdir=$(echo "$item" | jq -r '.workdir // empty')
+    engine_from_workdir "$workdir"
 }
 
-function msg_success() { echo -e "${C_SUCCESS}[✓] $1${RESET}"; }
-function msg_error()   { echo -e "${C_ERROR}[✗] $1${RESET}"; }
-function msg_info()    { echo -e "${C_PRIMARY}[i] $1${RESET}"; }
-function msg_warn()    { echo -e "${C_WARN}[!] $1${RESET}"; }
-function pause()       { echo ""; read -p "Press Enter to return to menu..." -s; }
+project_cli_hint() {
+    local engine="$1"
+    local framework="$2"
 
-# --- Core Functions ---
-
-function sync_config_file() {
-    # Menyalin config.json dari services ke engines agar persisten dan sinkron
-    cp -f "$CONFIG_FILE" "$ENGINE_CONFIG_FILE"
+    case "$engine:$framework" in
+        node:nestjs) echo "npm run dev | npm run build | nest generate module <name>" ;;
+        node:nextjs) echo "npm run dev | npm run build | npx next telemetry disable" ;;
+        node:vite) echo "npm run dev | npm run build | npm run preview" ;;
+        node:express) echo "npm run dev | node server.js | npm install <package>" ;;
+        php:laravel) echo "php artisan | php artisan route:list | composer require <package>" ;;
+        php:slim) echo "composer install | composer require <package>" ;;
+        php:codeigniter) echo "php spark | php spark routes | composer require <package>" ;;
+        php:native) echo "php -v | composer init | composer require <package>" ;;
+        golang:nethttp|golang:gin) echo "go run . | go test ./... | go mod tidy" ;;
+        python:django) echo "python manage.py runserver 0.0.0.0:8000 | python manage.py makemigrations | python manage.py shell" ;;
+        python:flask) echo "flask --app app run --host 0.0.0.0 --port 8000 | python -m flask routes" ;;
+        python:fastapi) echo "uvicorn main:app --host 0.0.0.0 --port 8000 | python -m pip install <package>" ;;
+        python:native) echo "python app.py | python -m pip install <package>" ;;
+        spring:springboot) echo "mvn spring-boot:run | mvn test | mvn package" ;;
+        spring:jakartaee) echo "mvn jetty:run | mvn package | mvn test" ;;
+        *) echo "bash | ls -la | pwd" ;;
+    esac
 }
 
-function sync_hosts() {
+open_default_browser() {
+    local target_url="$1"
+
+    if command -v open >/dev/null 2>&1; then
+        open "$target_url" >/dev/null 2>&1
+        return $?
+    fi
+
+    if command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$target_url" >/dev/null 2>&1
+        return $?
+    fi
+
+    if command -v gio >/dev/null 2>&1; then
+        gio open "$target_url" >/dev/null 2>&1
+        return $?
+    fi
+
+    return 1
+}
+
+project_browser_url() {
+    local domain="$1"
+    echo "http://${domain}"
+}
+
+ide_catalog() {
+    cat <<'EOF'
+code|Visual Studio Code|cli|code|code --new-window
+cursor|Cursor|app|Cursor|open -a Cursor
+zed|Zed|cli|zed|zed
+subl|Sublime Text|cli|subl|subl
+idea|IntelliJ IDEA|app|IntelliJ IDEA|open -a "IntelliJ IDEA"
+phpstorm|PhpStorm|app|PhpStorm|open -a PhpStorm
+webstorm|WebStorm|app|WebStorm|open -a WebStorm
+goland|GoLand|app|GoLand|open -a GoLand
+pycharm|PyCharm|app|PyCharm|open -a PyCharm
+androidstudio|Android Studio|app|Android Studio|open -a "Android Studio"
+xcode|Xcode|app|Xcode|open -a Xcode
+EOF
+}
+
+ide_is_installed() {
+    local kind="$1"
+    local detect="$2"
+
+    case "$kind" in
+        cli)
+            command -v "$detect" >/dev/null 2>&1
+            ;;
+        app)
+            open -Ra "$detect" >/dev/null 2>&1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ide_record_matches() {
+    local choice="$1"
+    local id="$2"
+    local label="$3"
+    local detect="$4"
+
+    local normalized_choice
+    local normalized_id
+    local normalized_label
+    local normalized_detect
+    normalized_choice=$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]')
+    normalized_id=$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')
+    normalized_label=$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]')
+    normalized_detect=$(printf '%s' "$detect" | tr '[:upper:]' '[:lower:]')
+
+    [ "$normalized_choice" == "$normalized_id" ] && return 0
+    [ "$normalized_choice" == "$normalized_label" ] && return 0
+    [ "$normalized_choice" == "$normalized_detect" ] && return 0
+    return 1
+}
+
+installed_ide_records() {
+    local found=false
+    while IFS='|' read -r id label kind detect launcher; do
+        [ -z "$id" ] && continue
+        if ide_is_installed "$kind" "$detect"; then
+            found=true
+            echo "$id|$label|$kind|$detect|$launcher"
+        fi
+    done <<EOF
+$(ide_catalog)
+EOF
+
+    if [ "$found" == "false" ]; then
+        return 1
+    fi
+}
+
+installed_ide_labels() {
+    installed_ide_records | while IFS='|' read -r _id label _kind _detect _launcher; do
+        [ -n "$label" ] && echo "$label"
+    done
+}
+
+installed_ide_count() {
+    installed_ide_records | wc -l | tr -d ' '
+}
+
+installed_browser_count() {
+    local count=0
+    if command -v open >/dev/null 2>&1; then
+        count=$((count + 1))
+    fi
+    if command -v xdg-open >/dev/null 2>&1; then
+        count=$((count + 1))
+    fi
+    if command -v gio >/dev/null 2>&1; then
+        count=$((count + 1))
+    fi
+    echo "$count"
+}
+
+ide_record_for_choice() {
+    local choice="$1"
+    local record
+
+    while IFS='|' read -r id label kind detect launcher; do
+        [ -z "$id" ] && continue
+        if ide_record_matches "$choice" "$id" "$label" "$detect"; then
+            record="$id|$label|$kind|$detect|$launcher"
+            break
+        fi
+    done <<EOF
+$(ide_catalog)
+EOF
+
+    if [ -n "$record" ]; then
+        echo "$record"
+        return 0
+    fi
+    return 1
+}
+
+ide_launch_project() {
+    local ide_choice="$1"
+    local project_path="$2"
+
+    local record
+    record=$(ide_record_for_choice "$ide_choice") || return 1
+
+    local id label kind detect launcher
+    IFS='|' read -r id label kind detect launcher <<< "$record"
+
+    if [ "$kind" == "cli" ]; then
+        command -v "$detect" >/dev/null 2>&1 || {
+            msg_error "CLI IDE '$label' tidak tersedia."
+            return 1
+        }
+        if [ "$id" == "code" ]; then
+            "$detect" --new-window "$project_path" >/dev/null 2>&1
+        else
+            "$detect" "$project_path" >/dev/null 2>&1
+        fi
+        return 0
+    fi
+
+    open -a "$detect" "$project_path" >/dev/null 2>&1
+}
+
+project_installed_ides_text() {
+    local labels
+    labels=$(installed_ide_labels | awk 'BEGIN{out=""} {if (out=="") out=$0; else out=out", "$0} END{print out}')
+    if [ -n "$labels" ]; then
+        echo "$labels"
+    else
+        echo "Tidak ada IDE terdeteksi"
+    fi
+}
+
+project_engine_summary() {
+    jq -r '
+        [.nginx.host[]? | select(.active != false) | (.engine // ((.workdir // "") | split("/")[1]) // "unknown")] 
+        | group_by(.) 
+        | map("\(.[0]):\(length)") 
+        | join(" | ")
+    ' "$CONFIG_FILE" 2>/dev/null
+}
+
+project_pick_ide() {
+    local selected=""
+    local count
+    count=$(installed_ide_count)
+
+    if [ "$count" -le 0 ]; then
+        msg_error "Tidak ada IDE terdeteksi di sistem ini."
+        return 1
+    fi
+
+    if [ "$count" -eq 1 ]; then
+        installed_ide_records | head -n 1 | cut -d'|' -f1
+        return 0
+    fi
+
+    echo ""
+    echo "Pilih IDE:"
+    installed_ide_records | while IFS='|' read -r id label _kind _detect _launcher; do
+        echo "  - $id | $label"
+    done
+    echo ""
+    read -p "Masukkan ID IDE (atau Enter untuk batal): " selected
+    if [ -z "$selected" ]; then
+        return 1
+    fi
+
+    local record
+    record=$(ide_record_for_choice "$selected") || {
+        msg_error "IDE '$selected' tidak terdeteksi atau tidak didukung."
+        return 1
+    }
+    echo "$record" | cut -d'|' -f1
+}
+
+framework_json_query() {
+    if [ -f "$FRAMEWORK_CONFIG_FILE" ]; then
+        jq -r "$@" "$FRAMEWORK_CONFIG_FILE" 2>/dev/null
+    fi
+}
+
+framework_options() {
+    local engine="$1"
+    framework_json_query --arg eng "$engine" '.engines[$eng].frameworks[]?.id' | tr '\n' ' '
+}
+
+default_framework_for_engine() {
+    local engine="$1"
+    local framework
+    framework=$(framework_json_query --arg eng "$engine" '.engines[$eng].default // empty')
+    if [ -n "$framework" ]; then
+        echo "$framework"
+    else
+        framework_options "$engine" | awk '{print $1}'
+    fi
+}
+
+is_supported_framework() {
+    local engine="$1"
+    local framework="$2"
+    local supported
+    for supported in $(framework_options "$engine"); do
+        if [ "$supported" == "$framework" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+framework_label() {
+    local framework="$1"
+    local label
+    label=$(framework_json_query --arg fw "$framework" '
+        first(.engines[]?.frameworks[]? | select(.id == $fw) | .label) // empty
+    ')
+    if [ -n "$label" ]; then
+        echo "$label"
+    else
+        echo "$framework"
+    fi
+}
+
+default_port_for_framework() {
+    local key="$1"
+    local engine="${key%%:*}"
+    local framework="${key#*:}"
+    local port
+    port=$(framework_json_query --arg eng "$engine" --arg fw "$framework" '
+        first(.engines[$eng].frameworks[]? | select(.id == $fw) | .port) // empty
+    ')
+    if [ -n "$port" ]; then
+        echo "$port"
+    else
+        echo "8080"
+    fi
+}
+
+start_command_for_project() {
+    local engine="$1"
+    local framework="$2"
+    local port="$3"
+    local command
+    command=$(framework_json_query --arg eng "$engine" --arg fw "$framework" '
+        first(.engines[$eng].frameworks[]? | select(.id == $fw) | .start_command) // empty
+    ')
+    echo "${command//__PORT__/$port}"
+}
+
+compose_environment_lines() {
+    local engine="$1"
+
+    case "$engine" in
+        node)
+            echo "      NODE_ENV: \"development\""
+            ;;
+        php)
+            echo "      APP_ENV: \"local\""
+            echo "      CI_ENVIRONMENT: \"development\""
+            echo "      COMPOSER_CACHE_DIR: \"/tmp/composer-cache\""
+            ;;
+        python)
+            echo "      PYTHONUNBUFFERED: \"1\""
+            echo "      PIP_CACHE_DIR: \"/root/.cache/pip\""
+            ;;
+        spring)
+            echo "      SPRING_PROFILES_ACTIVE: \"local\""
+            ;;
+    esac
+}
+
+compose_dependency_mounts() {
+    local engine="$1"
+    local framework="$2"
+    local volume_prefix="$3"
+
+    case "$engine" in
+        node)
+            echo "      - ${volume_prefix}_node_modules:/var/www/html/node_modules"
+            ;;
+        php)
+            if [ "$framework" != "native" ]; then
+                echo "      - ${volume_prefix}_vendor:/var/www/html/vendor"
+                echo "      - ${volume_prefix}_composer:/tmp/composer-cache"
+            fi
+            ;;
+        golang)
+            echo "      - ${volume_prefix}_go_pkg:/go/pkg/mod"
+            echo "      - ${volume_prefix}_go_build:/root/.cache/go-build"
+            ;;
+        python)
+            echo "      - ${volume_prefix}_pip:/root/.cache/pip"
+            ;;
+        spring)
+            echo "      - ${volume_prefix}_m2:/root/.m2"
+            echo "      - ${volume_prefix}_gradle:/root/.gradle"
+            ;;
+    esac
+}
+
+compose_dependency_volume_names() {
+    local engine="$1"
+    local framework="$2"
+    local volume_prefix="$3"
+
+    case "$engine" in
+        node)
+            echo "${volume_prefix}_node_modules"
+            ;;
+        php)
+            if [ "$framework" != "native" ]; then
+                echo "${volume_prefix}_vendor"
+                echo "${volume_prefix}_composer"
+            fi
+            ;;
+        golang)
+            echo "${volume_prefix}_go_pkg"
+            echo "${volume_prefix}_go_build"
+            ;;
+        python)
+            echo "${volume_prefix}_pip"
+            ;;
+        spring)
+            echo "${volume_prefix}_m2"
+            echo "${volume_prefix}_gradle"
+            ;;
+    esac
+}
+
+engine_state() {
+    local engine="$1"
+    jq -r --arg eng "$engine" '
+        (.engines // {}) as $engines |
+        if ($engines | has($eng)) then $engines[$eng] else true end
+    ' "$CONFIG_FILE" 2>/dev/null
+}
+
+ensure_engines_config() {
+    local has_engines
+    has_engines=$(jq '.engines' "$CONFIG_FILE" 2>/dev/null)
+    if [ "$has_engines" == "null" ] || [ -z "$has_engines" ]; then
+        local tmp
+        tmp=$(mktemp)
+        jq '. + {engines: {node: true, php: true, golang: true, spring: true, python: true}}' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+        sync_config_file
+    fi
+}
+
+draw_active_engines() {
+    local w=$1
+    local show_title="${2:-true}"
+    local found=false
+
+    ensure_engines_config
+    if [ "$show_title" == "true" ]; then
+        draw_row "$w" "\033[1;34mEngine Aktif:\033[0m"
+    fi
+
+    for eng in "${SUPPORTED_ENGINES[@]}"; do
+        local state
+        state=$(engine_state "$eng")
+        if [ "$state" == "true" ]; then
+            found=true
+            draw_row "$w" "  \033[1;32m●\033[0m $(printf "%-18s" "$(engine_language "$eng")") Engine: \033[1;37m$(engine_name "$eng")\033[0m"
+        fi
+    done
+
+    if [ "$found" == "false" ]; then
+        draw_row "$w" "  \033[1;31mTidak ada engine aktif.\033[0m"
+    fi
+}
+
+# ==============================================================================
+# 2. CORE ACTIONS
+# ==============================================================================
+
+sync_config_file() {
+    cp -f "$CONFIG_FILE" "$ENGINE_CONFIG_FILE" 2>/dev/null || true
+}
+
+sync_hosts() {
     msg_info "Syncing /etc/hosts..."
-    local DOMAINS=$(jq -r '.nginx.host[] | select(.active != false) | .domain' $CONFIG_FILE 2>/dev/null)
+    local DOMAINS=$(jq -r '.nginx.host[] | select(.active != false) | .domain' "$CONFIG_FILE" 2>/dev/null)
     
     local BLOCK_START="# --- KREABOX DYNAMIC HOSTS START ---"
     local BLOCK_END="# --- KREABOX DYNAMIC HOSTS END ---"
-    
     local TEMP_HOSTS=$(mktemp)
     
     awk -v start="$BLOCK_START" -v end="$BLOCK_END" '
@@ -95,20 +780,20 @@ function sync_hosts() {
     msg_success "/etc/hosts updated successfully!"
 }
 
-function prompt_sync_hosts() {
+prompt_sync_hosts() {
     echo ""
-    read -p "$(echo -e ${C_WARN}"[?] Sync /etc/hosts to apply local domain changes? (y/N): "${RESET})" SYNC_ANS
+    read -p "  Apakah Anda ingin melakukan sinkronisasi /etc/hosts sekarang? (y/N): " SYNC_ANS
     if [[ "$SYNC_ANS" =~ ^[Yy]$ ]]; then
         sync_hosts
     fi
 }
 
-function generate_compose() {
+generate_compose() {
     msg_info "Generating docker-compose.yml based on active projects..."
+    local VOLUME_FILE
+    VOLUME_FILE=$(mktemp)
     
-    cat <<EOF > docker-compose.yml
-version: '3.8'
-
+    cat <<EOF > "${ABS_PATH}/docker-compose.yml"
 services:
   reverse-proxy:
     image: traefik:v2.10
@@ -127,28 +812,54 @@ services:
       - dev_network
 EOF
 
-    jq -c '.nginx.host[] | select(.active != false)' $CONFIG_FILE 2>/dev/null | while read -r item; do
+    jq -c '.nginx.host[] | select(.active != false)' "$CONFIG_FILE" 2>/dev/null | while read -r item; do
         DOMAIN=$(echo "$item" | jq -r '.domain')
         WORKDIR=$(echo "$item" | jq -r '.workdir')
         PORT=$(echo "$item" | jq -r '.local_port')
+        START_COMMAND=$(echo "$item" | jq -r '.start_command // empty')
+        ENGINE=$(echo "$item" | jq -r '.engine // empty')
+        FRAMEWORK_RAW=$(echo "$item" | jq -r '.framework // empty')
+        FRAMEWORK="$FRAMEWORK_RAW"
+        if [ -z "$FRAMEWORK" ]; then FRAMEWORK="native"; fi
         
         if [ -z "$DOMAIN" ] || [ "$DOMAIN" == "null" ]; then continue; fi
         
-        ENGINE=$(echo "$WORKDIR" | cut -d'/' -f2)
-        CLEAN_NAME=$(echo "$DOMAIN" | tr '.' '_')
-        
-        TARGET_PORT=$PORT
-        if [ "$ENGINE" == "php" ]; then
-            TARGET_PORT="80"
+        if [ -z "$ENGINE" ] || [ "$ENGINE" == "null" ]; then
+            ENGINE=$(engine_from_workdir "$WORKDIR")
         fi
         
-        cat <<EOF >> docker-compose.yml
+        # Check if engine is active
+        ENGINE_ACTIVE=$(engine_state "$ENGINE")
+        if [ "$ENGINE_ACTIVE" == "false" ]; then
+            continue
+        fi
+
+        CLEAN_NAME=$(echo "$DOMAIN" | tr '.' '_')
+        VOLUME_PREFIX="kserver_${CLEAN_NAME}"
+        TARGET_PORT=$PORT
+        if [ "$ENGINE" == "php" ]; then TARGET_PORT="80"; fi
+        if [ -z "$START_COMMAND" ] && [ -n "$FRAMEWORK_RAW" ]; then
+            START_COMMAND=$(start_command_for_project "$ENGINE" "$FRAMEWORK" "$PORT")
+        fi
+        
+        cat <<EOF >> "${ABS_PATH}/docker-compose.yml"
 
   app-${CLEAN_NAME}:
     build: ./engines/${ENGINE}
     container_name: app-${CLEAN_NAME}
+    working_dir: /var/www/html
+    init: true
+    environment:
+      KREABOX_DOMAIN: "${DOMAIN}"
+      KREABOX_ENGINE: "${ENGINE}"
+      KREABOX_FRAMEWORK: "${FRAMEWORK}"
+      KREABOX_PORT: "${PORT}"
+      PORT: "${PORT}"
+      HOST: "0.0.0.0"
+$(compose_environment_lines "$ENGINE")
     volumes:
       - ./${WORKDIR}:/var/www/html
+$(compose_dependency_mounts "$ENGINE" "$FRAMEWORK" "$VOLUME_PREFIX")
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.${CLEAN_NAME}.rule=Host(\`${DOMAIN}\`)"
@@ -156,104 +867,1051 @@ EOF
     networks:
       - dev_network
 EOF
-        if [ "$ENGINE" != "php" ]; then
-            cat <<EOF >> docker-compose.yml
-    command: tail -f /dev/null
-EOF
+        if [ -n "$START_COMMAND" ]; then
+            echo "    command: ${START_COMMAND}" >> "${ABS_PATH}/docker-compose.yml"
+        elif [ "$ENGINE" != "php" ]; then
+            echo "    command: tail -f /dev/null" >> "${ABS_PATH}/docker-compose.yml"
         fi
+
+        compose_dependency_volume_names "$ENGINE" "$FRAMEWORK" "$VOLUME_PREFIX" | while read -r volume_name; do
+            if [ -n "$volume_name" ]; then
+                echo "$volume_name" >> "$VOLUME_FILE"
+            fi
+        done
     done
     
-    cat <<EOF >> docker-compose.yml
+    cat <<EOF >> "${ABS_PATH}/docker-compose.yml"
 
 networks:
   dev_network:
     driver: bridge
 EOF
 
+    if [ -s "$VOLUME_FILE" ]; then
+        {
+            echo ""
+            echo "volumes:"
+            sort -u "$VOLUME_FILE" | while read -r volume_name; do
+                echo "  ${volume_name}:"
+                echo "    driver: local"
+            done
+        } >> "${ABS_PATH}/docker-compose.yml"
+    fi
+
+    rm -f "$VOLUME_FILE"
+
     msg_success "Docker Compose routing generated!"
 }
 
-function start_env() {
-    print_header
-    msg_info "Starting KServer Environment..."
+generate_project_template() {
+    local engine="$1"
+    local framework="$2"
+    local project_dir="$3"
+    local port="$4"
+    local domain="$5"
+    local app_name
+    app_name=$(basename "$project_dir" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')
+    if [ -z "$app_name" ]; then app_name="app"; fi
+
+    mkdir -p "$project_dir"
+
+    local generator_script="${GENERATOR_DIR}/${engine}/${framework}.sh"
+    if [ -f "$generator_script" ]; then
+        PROJECT_ENGINE="$engine" \
+        PROJECT_FRAMEWORK="$framework" \
+        PROJECT_DIR="$project_dir" \
+        PROJECT_PORT="$port" \
+        PROJECT_DOMAIN="$domain" \
+        PROJECT_APP_NAME="$app_name" \
+        bash "$generator_script"
+        return $?
+    fi
+
+    msg_error "Generator '${engine}/${framework}' tidak ditemukan di ${GENERATOR_DIR}."
+    return 1
+
+    case "$engine:$framework" in
+        node:express)
+            cat > "$project_dir/package.json" <<EOF
+{
+  "name": "$app_name",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch server.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.3"
+  }
+}
+EOF
+            cat > "$project_dir/server.js" <<EOF
+import express from "express";
+
+const app = express();
+const port = process.env.PORT || $port;
+
+app.get("/", (_req, res) => {
+  res.json({
+    app: "$app_name",
+    framework: "Express",
+    domain: "$domain"
+  });
+});
+
+app.listen(port, "0.0.0.0", () => {
+  console.log(\`$app_name running on port \${port}\`);
+});
+EOF
+            ;;
+        node:vite)
+            cat > "$project_dir/package.json" <<EOF
+{
+  "name": "$app_name",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port $port",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port $port"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "^4.2.1",
+    "vite": "^5.2.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {}
+}
+EOF
+            cat > "$project_dir/index.html" <<EOF
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>$app_name</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+EOF
+            mkdir -p "$project_dir/src"
+            cat > "$project_dir/src/main.jsx" <<EOF
+import React from "react";
+import { createRoot } from "react-dom/client";
+import "./style.css";
+
+function App() {
+  return (
+    <main>
+      <h1>$app_name</h1>
+      <p>Vite app for $domain</p>
+    </main>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<App />);
+EOF
+            cat > "$project_dir/src/style.css" <<EOF
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: #f6f8fb;
+  color: #111827;
+}
+
+main {
+  min-height: 100vh;
+  display: grid;
+  place-content: center;
+  text-align: center;
+}
+EOF
+            ;;
+        node:native)
+            cat > "$project_dir/package.json" <<EOF
+{
+  "name": "$app_name",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
+EOF
+            cat > "$project_dir/server.js" <<EOF
+import http from "http";
+
+const port = process.env.PORT || $port;
+
+http.createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ app: "$app_name", engine: "node", domain: "$domain" }));
+}).listen(port, "0.0.0.0");
+EOF
+            ;;
+        php:native)
+            cat > "$project_dir/index.php" <<EOF
+<?php
+header('Content-Type: application/json');
+echo json_encode([
+    'app' => '$app_name',
+    'engine' => 'php',
+    'framework' => 'native',
+    'domain' => '$domain',
+], JSON_PRETTY_PRINT);
+EOF
+            ;;
+        php:slim)
+            cat > "$project_dir/composer.json" <<EOF
+{
+  "require": {
+    "slim/slim": "^4.13",
+    "slim/psr7": "^1.6"
+  },
+  "scripts": {
+    "post-install-cmd": [
+      "mkdir -p public"
+    ]
+  }
+}
+EOF
+            mkdir -p "$project_dir/public"
+            cat > "$project_dir/public/index.php" <<EOF
+<?php
+require __DIR__ . '/../vendor/autoload.php';
+
+\$app = Slim\Factory\AppFactory::create();
+
+\$app->get('/', function (\$request, \$response) {
+    \$response->getBody()->write(json_encode([
+        'app' => '$app_name',
+        'framework' => 'Slim',
+        'domain' => '$domain',
+    ], JSON_PRETTY_PRINT));
+    return \$response->withHeader('Content-Type', 'application/json');
+});
+
+\$app->run();
+EOF
+            cat > "$project_dir/index.php" <<EOF
+<?php
+require __DIR__ . '/public/index.php';
+EOF
+            ;;
+        golang:nethttp)
+            cat > "$project_dir/go.mod" <<EOF
+module $app_name
+
+go 1.22
+EOF
+            cat > "$project_dir/main.go" <<EOF
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+)
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "$port"
+	}
+
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"app": "$app_name",
+			"framework": "net/http",
+			"domain": "$domain",
+		})
+	})
+
+	log.Fatal(http.ListenAndServe("0.0.0.0:"+port, nil))
+}
+EOF
+            ;;
+        golang:gin)
+            cat > "$project_dir/go.mod" <<EOF
+module $app_name
+
+go 1.22
+
+require github.com/gin-gonic/gin v1.10.0
+EOF
+            cat > "$project_dir/main.go" <<EOF
+package main
+
+import (
+	"os"
+
+	"github.com/gin-gonic/gin"
+)
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "$port"
+	}
+
+	r := gin.Default()
+	r.GET("/", func(c *gin.Context) {
+		c.JSON(200, gin.H{
+			"app": "$app_name",
+			"framework": "Gin",
+			"domain": "$domain",
+		})
+	})
+
+	r.Run("0.0.0.0:" + port)
+}
+EOF
+            ;;
+        python:flask)
+            cat > "$project_dir/requirements.txt" <<EOF
+flask==3.0.2
+EOF
+            cat > "$project_dir/app.py" <<EOF
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return jsonify(app="$app_name", framework="Flask", domain="$domain")
+EOF
+            ;;
+        python:fastapi)
+            cat > "$project_dir/requirements.txt" <<EOF
+fastapi==0.110.0
+uvicorn[standard]==0.27.1
+EOF
+            cat > "$project_dir/main.py" <<EOF
+from fastapi import FastAPI
+
+app = FastAPI(title="$app_name")
+
+@app.get("/")
+def index():
+    return {"app": "$app_name", "framework": "FastAPI", "domain": "$domain"}
+EOF
+            ;;
+        python:django)
+            cat > "$project_dir/requirements.txt" <<EOF
+django==5.0.3
+EOF
+            cat > "$project_dir/manage.py" <<EOF
+#!/usr/bin/env python
+import os
+import sys
+
+if __name__ == "__main__":
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "app.settings")
+    from django.core.management import execute_from_command_line
+    execute_from_command_line(sys.argv)
+EOF
+            mkdir -p "$project_dir/app"
+            cat > "$project_dir/app/__init__.py" <<EOF
+EOF
+            cat > "$project_dir/app/settings.py" <<EOF
+SECRET_KEY = "dev-secret-key"
+DEBUG = True
+ROOT_URLCONF = "app.urls"
+ALLOWED_HOSTS = ["*"]
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth"]
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": "db.sqlite3"}}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+EOF
+            cat > "$project_dir/app/urls.py" <<EOF
+from django.http import JsonResponse
+from django.urls import path
+
+def index(_request):
+    return JsonResponse({"app": "$app_name", "framework": "Django", "domain": "$domain"})
+
+urlpatterns = [path("", index)]
+EOF
+            ;;
+        python:native)
+            cat > "$project_dir/app.py" <<EOF
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        payload = {"app": "$app_name", "engine": "python", "domain": "$domain"}
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("0.0.0.0", $port), Handler).serve_forever()
+EOF
+            ;;
+        spring:springboot)
+            cat > "$project_dir/pom.xml" <<EOF
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.2.4</version>
+  </parent>
+  <groupId>local.kreabox</groupId>
+  <artifactId>$app_name</artifactId>
+  <version>0.0.1-SNAPSHOT</version>
+  <properties>
+    <java.version>21</java.version>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+EOF
+            mkdir -p "$project_dir/src/main/java/local/kreabox/app"
+            mkdir -p "$project_dir/src/main/resources"
+            cat > "$project_dir/src/main/resources/application.properties" <<EOF
+server.port=$port
+server.address=0.0.0.0
+EOF
+            cat > "$project_dir/src/main/java/local/kreabox/app/Application.java" <<EOF
+package local.kreabox.app;
+
+import java.util.Map;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@SpringBootApplication
+@RestController
+public class Application {
+    public static void main(String[] args) {
+        SpringApplication.run(Application.class, args);
+    }
+
+    @GetMapping("/")
+    public Map<String, String> index() {
+        return Map.of("app", "$app_name", "framework", "Spring Boot", "domain", "$domain");
+    }
+}
+EOF
+            ;;
+        *)
+            cat > "$project_dir/index.html" <<EOF
+<!doctype html>
+<html>
+  <body>
+    <h1>$app_name</h1>
+    <p>$engine project for $domain</p>
+  </body>
+</html>
+EOF
+            ;;
+    esac
+}
+
+select_project_framework() {
+    local engine="$1"
+    local options
+    local frameworks=()
+    local framework
+    local choice
+
+    options=$(framework_options "$engine")
+    for framework in $options; do
+        frameworks+=("$framework")
+    done
+
+    if [ "${#frameworks[@]}" -eq 0 ]; then
+        msg_error "Tidak ada framework yang terdaftar untuk engine '$engine'."
+        return 1
+    fi
+
+    echo -e "\nPilih framework:"
+    local i=1
+    for framework in "${frameworks[@]}"; do
+        echo "  [$i] $(framework_label "$framework")"
+        ((i++))
+    done
+
+    while true; do
+        read -p "Pilihan framework [1-${#frameworks[@]}]: " choice
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#frameworks[@]}" ]; then
+            PROJECT_FRAMEWORK="${frameworks[$((choice-1))]}"
+            return 0
+        fi
+        msg_warn "Pilihan framework tidak valid."
+    done
+}
+
+set_engine_state() {
+    local engine="$1"
+    local enabled="$2"
+    local tmp
+    tmp=$(mktemp)
+    jq --arg eng "$engine" --argjson enabled "$enabled" '
+        .engines[$eng] = $enabled
+    ' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+    sync_config_file
+}
+
+apply_engine_state() {
+    local engine="$1"
+    local enabled="$2"
+    local engine_label
+    local project_count
+    local services=()
+    local service
+
+    ensure_engines_config
+    if ! is_supported_engine "$engine"; then
+        msg_error "Engine '$engine' tidak didukung."
+        return 1
+    fi
+
+    engine_label=$(engine_name "$engine")
+    project_count=$(project_count_for_engine "$engine")
+
+    while read -r service; do
+        if [ -n "$service" ]; then
+            services+=("$service")
+        fi
+    done < <(project_services_for_engine "$engine")
+
+    set_engine_state "$engine" "$enabled"
+
+    if [ "$enabled" == "false" ]; then
+        if [ "${#services[@]}" -gt 0 ]; then
+            msg_info "Stopping engine $engine_label ($project_count project)..."
+            $COMPOSE_CMD stop "${services[@]}" >/dev/null 2>&1 || true
+            $COMPOSE_CMD rm -f "${services[@]}" >/dev/null 2>&1 || true
+            docker rm -f "${services[@]}" >/dev/null 2>&1 || true
+        else
+            msg_info "Engine $engine_label dinonaktifkan. Tidak ada project aktif untuk engine ini."
+        fi
+
+        generate_compose
+        if ! $COMPOSE_CMD up -d --remove-orphans; then
+            msg_error "Gagal menerapkan stop engine $engine_label ke Docker Compose."
+            return 1
+        fi
+        msg_success "Engine $engine_label berhasil di-stop."
+    else
+        msg_info "Starting engine $engine_label ($project_count project)..."
+        generate_compose
+        if [ "${#services[@]}" -gt 0 ]; then
+            if ! $COMPOSE_CMD up -d --remove-orphans reverse-proxy "${services[@]}"; then
+                msg_error "Gagal start engine $engine_label."
+                return 1
+            fi
+        else
+            if ! $COMPOSE_CMD up -d --remove-orphans reverse-proxy; then
+                msg_error "Gagal start reverse-proxy untuk engine $engine_label."
+                return 1
+            fi
+        fi
+        msg_success "Engine $engine_label berhasil di-start."
+    fi
+}
+
+toggle_engine_state() {
+    local engine="$1"
+    local current_state
+    current_state=$(engine_state "$engine")
+
+    if [ "$current_state" == "true" ]; then
+        apply_engine_state "$engine" false
+    else
+        apply_engine_state "$engine" true
+    fi
+}
+
+engine_list() {
+    local w=$(get_width)
+    clear
+    draw_header "$w" "\033[1;36mDAFTAR ENGINE\033[0m"
+    draw_sep "$w"
+    ensure_engines_config
+
+    for eng in "${SUPPORTED_ENGINES[@]}"; do
+        local state
+        local project_count
+        state=$(engine_state "$eng")
+        project_count=$(project_count_for_engine "$eng")
+        if [ "$state" == "true" ]; then
+            draw_row "$w" "  \033[1;32m●\033[0m $(printf "%-10s" "$(engine_name "$eng")") $(printf "%-20s" "$(engine_language "$eng")") Aktif | $project_count project"
+        else
+            draw_row "$w" "  \033[1;31m○\033[0m $(printf "%-10s" "$(engine_name "$eng")") $(printf "%-20s" "$(engine_language "$eng")") Nonaktif | $project_count project"
+        fi
+    done
+
+    draw_footer "$w"
+}
+
+env_start() {
+    local w=$(get_width)
+    echo
+    draw_header "$w" "\033[1;36mMENJALANKAN ENVIRONMENT\033[0m"
+    draw_footer "$w"
+    echo
     generate_compose
-    docker compose up -d --remove-orphans
-    msg_success "Environment is UP and running."
-    pause
+    $COMPOSE_CMD up -d --remove-orphans
 }
 
-function stop_env() {
-    print_header
-    msg_warn "Stopping KServer Environment..."
-    docker compose down
-    msg_success "Environment is DOWN."
-    pause
+env_stop() {
+    local w=$(get_width)
+    echo
+    draw_header "$w" "\033[1;33mMENGHENTIKAN ENVIRONMENT\033[0m"
+    draw_footer "$w"
+    echo
+    $COMPOSE_CMD down
 }
 
-function list_projects_quiet() {
-    echo -e "${BOLD}${C_PRIMARY}  %-25s %-30s %-8s %-10s${RESET}" "DOMAIN" "WORKDIR" "PORT" "STATUS"
-    echo -e "${DIM}  ─────────────────────────────────────────────────────────────────────────────${RESET}"
-    jq -r '.nginx.host[] | "\(.domain)|\(.workdir)|\(.local_port)|\(if .active == false then "Inactive" else "Active" end)"' $CONFIG_FILE 2>/dev/null | \
-    awk -F'|' -v success="${C_SUCCESS}" -v warn="${C_WARN}" -v reset="${RESET}" '
-    {
-        status_color = ($4 == "Active") ? success : warn;
-        printf "  %-25s %-30s %-8s %s%-10s%s\n", $1, $2, $3, status_color, $4, reset
-    }'
-    echo -e "${DIM}  ─────────────────────────────────────────────────────────────────────────────${RESET}\n"
+env_reload() {
+    local w=$(get_width)
+    echo
+    draw_header "$w" "\033[1;36mTERAPKAN KONFIGURASI\033[0m"
+    draw_footer "$w"
+    echo
+    generate_compose
+    echo "Menerapkan perubahan ke Docker..."
+    $COMPOSE_CMD up -d --remove-orphans
 }
 
-function list_projects() {
-    print_header
-    echo -e "${BOLD}📋 Active & Inactive Projects${RESET}\n"
-    list_projects_quiet
-    pause
-}
-
-function add_project() {
-    print_header
-    echo -e "${BOLD}➕ Add New Project${RESET}\n"
+project_list() {
+    local w=$(get_width)
+    clear
+    draw_header "$w" "\033[1;36mDAFTAR PROJECT\033[0m"
+    draw_sep "$w"
+    draw_active_engines "$w" true
+    draw_sep "$w"
+    draw_row "$w" "IDE terdeteksi : $(project_installed_ides_text)"
+    draw_row "$w" "Browser default: tersedia $(installed_browser_count)/3 launcher"
     
-    read -p "$(echo -e ${C_PRIMARY}"[?] Domain (e.g., myapp.local)  : "${RESET})" NEW_DOMAIN
-    if [ -z "$NEW_DOMAIN" ]; then msg_error "Domain cannot be empty."; pause; return; fi
+    local domains=$(jq -r '.nginx.host[]? | .domain' "$CONFIG_FILE" 2>/dev/null)
+    local total_count
+    local active_count
+    local inactive_count
+    local runnable_count
+    total_count=$(jq '.nginx.host | length' "$CONFIG_FILE" 2>/dev/null || echo "0")
+    active_count=$(jq '[.nginx.host[]? | select(.active != false)] | length' "$CONFIG_FILE" 2>/dev/null || echo "0")
+    inactive_count=$((total_count - active_count))
+    runnable_count=$(jq -r '
+        [
+            .nginx.host[]? |
+            select(.active != false) |
+            (.engine // ((.workdir // "") | split("/")[1]) // "unknown") as $engine |
+            select((if (($root.engines // {}) | has($engine)) then $root.engines[$engine] else true end) != false)
+        ] | length
+    ' "$CONFIG_FILE" 2>/dev/null || echo "0")
 
-    echo -e "${C_PRIMARY}[?] Select Engine: ${RESET}"
-    local engines=("node" "php" "golang" "spring" "python")
-    select ENGINE in "${engines[@]}"; do
+    draw_row "$w" "Ringkasan     : $active_count aktif | $inactive_count nonaktif | $runnable_count siap jalan"
+    local engine_summary
+    engine_summary=$(project_engine_summary)
+    if [ -n "$engine_summary" ]; then
+        draw_row "$w" "Distribusi     : $engine_summary"
+    fi
+    if [ -z "$domains" ]; then
+        draw_row "$w" "Tidak ada project yang terdaftar."
+    else
+        draw_row "$w" "\033[1;34mProject per bahasa dan engine:\033[0m"
+        local engines=$(jq -r '[.nginx.host[]? | (.engine // ((.workdir // "") | split("/")[1]) // "unknown")] | unique | .[]' "$CONFIG_FILE" 2>/dev/null)
+        
+        for eng in $engines; do
+            local language
+            local engine_label
+            local engine_active
+            language=$(engine_language "$eng")
+            engine_label=$(engine_name "$eng")
+            engine_active=$(engine_state "$eng")
+
+            if [ "$engine_active" == "false" ]; then
+                draw_row "$w" " \033[1;35m[$language]\033[0m Engine: \033[1;37m$engine_label\033[0m | \033[31mNonaktif\033[0m"
+            else
+                draw_row "$w" " \033[1;35m[$language]\033[0m Engine: \033[1;37m$engine_label\033[0m | \033[32mAktif\033[0m"
+            fi
+
+            jq -c --arg e "$eng" '.nginx.host[]? | select((.engine // ((.workdir // "") | split("/")[1]) // "unknown") == $e)' "$CONFIG_FILE" 2>/dev/null | while read -r item; do
+                local d=$(echo "$item" | jq -r '.domain')
+                local wk=$(echo "$item" | jq -r '.workdir')
+                local pt=$(echo "$item" | jq -r '.local_port')
+                local act=$(echo "$item" | jq -r '.active')
+                local fw=$(echo "$item" | jq -r '.framework // "native"')
+                local fw_label
+                fw_label=$(framework_label "$fw")
+                
+                if [ "$act" == "false" ] || [ "$engine_active" == "false" ]; then
+                    local reason="nonaktif"
+                    if [ "$act" != "false" ] && [ "$engine_active" == "false" ]; then
+                        reason="engine nonaktif"
+                    fi
+                    draw_row "$w" "    \033[1;33m○\033[0m $d | $fw_label | Port $pt | $wk | $reason"
+                else
+                    draw_row "$w" "    \033[1;32m●\033[0m $d | $fw_label | Port $pt | $wk | aktif"
+                fi
+            done
+        done
+    fi
+    draw_footer "$w"
+}
+
+project_list_browser() {
+    local action=""
+
+    while true; do
+        project_list
+        echo ""
+        echo "Aksi: [d] Detail  [c] CLI  [o] IDE  [b] Browser  [Enter/q] Kembali"
+        read -r -n 1 -s action || break
+        echo ""
+
+        case "$action" in
+            o|O)
+                project_open_ide
+                pause_for_continue
+                ;;
+            b|B)
+                project_open_browser
+                pause_for_continue
+                ;;
+            d|D)
+                project_detail
+                pause_for_continue
+                ;;
+            c|C)
+                project_cli
+                pause_for_continue
+                ;;
+            q|Q|"")
+                break
+                ;;
+        esac
+    done
+}
+
+project_detail() {
+    local domain="$1"
+    local w=$(get_width)
+
+    if [ -z "$domain" ]; then
+        project_list
+        echo ""
+        read -p "Masukkan Domain project (atau Enter untuk batal): " domain
+        if [ -z "$domain" ]; then return; fi
+        if [[ "$domain" == "q" || "$domain" == "Q" ]]; then return; fi
+    fi
+
+    local item
+    item=$(project_by_domain "$domain")
+    if [ -z "$item" ]; then
+        msg_error "Project '$domain' tidak ditemukan."
+        return 1
+    fi
+
+    local workdir
+    local engine
+    local framework
+    local framework_name
+    local port
+    local active
+    local engine_active
+    local service
+    local start_command
+    local route_url
+    local project_path
+    local container_id
+    local container_status
+
+    workdir=$(echo "$item" | jq -r '.workdir // "-"')
+    engine=$(project_engine_from_item "$item")
+    framework=$(echo "$item" | jq -r '.framework // "native"')
+    framework_name=$(framework_label "$framework")
+    port=$(echo "$item" | jq -r '.local_port // "-"')
+    active=$(echo "$item" | jq -r 'if .active == false then "Nonaktif" else "Aktif" end')
+    engine_active=$(engine_state "$engine")
+    service=$(service_name_from_domain "$domain")
+    start_command=$(echo "$item" | jq -r '.start_command // empty')
+    route_url="http://${domain}"
+    project_path="${ABS_PATH}/${workdir}"
+
+    container_id=$($COMPOSE_CMD ps -q "$service" 2>/dev/null || true)
+    if [ -n "$container_id" ]; then
+        container_status="\033[1;32mRUNNING\033[0m"
+    else
+        container_status="\033[1;31mSTOPPED\033[0m"
+    fi
+
+    clear
+    draw_header "$w" "\033[1;36mDETAIL PROJECT\033[0m"
+    draw_sep "$w"
+    draw_row "$w" "Domain        : \033[1;37m$domain\033[0m"
+    draw_row "$w" "URL           : \033[1;36m$route_url\033[0m"
+    draw_row "$w" "Status        : $active"
+    if [ "$engine_active" == "false" ]; then
+        draw_row "$w" "Engine        : \033[1;31m$(engine_name "$engine") Nonaktif\033[0m"
+    else
+        draw_row "$w" "Engine        : \033[1;32m$(engine_name "$engine") Aktif\033[0m"
+    fi
+    draw_row "$w" "Language      : $(engine_language "$engine")"
+    draw_row "$w" "Framework     : $framework_name ($framework)"
+    draw_row "$w" "Port          : $port"
+    draw_row "$w" "Service       : $service"
+    draw_row "$w" "Container     : $container_status"
+    draw_row "$w" "Workdir       : $workdir"
+    draw_row "$w" "Path          : $project_path"
+    draw_row "$w" "IDE Terdeteksi: $(project_installed_ides_text)"
+    if [ -n "$start_command" ]; then
+        draw_row "$w" "Start Command : $start_command"
+    else
+        draw_row "$w" "Start Command : perintah bawaan container"
+    fi
+    draw_sep "$w"
+    draw_row "$w" "Konteks CLI   : /var/www/html"
+    draw_row "$w" "Contoh CLI    : $(project_cli_hint "$engine" "$framework")"
+    draw_row "$w" "Buka IDE      : kserver ide <domain>"
+    draw_row "$w" "Buka Browser  : kserver browse <domain>"
+    draw_footer "$w"
+}
+
+project_cli() {
+    local domain="$1"
+    shift || true
+
+    if [ -z "$domain" ]; then
+        project_list
+        echo ""
+        read -p "Masukkan Domain project untuk CLI (atau Enter untuk batal): " domain
+        if [ -z "$domain" ]; then return; fi
+        if [[ "$domain" == "q" || "$domain" == "Q" ]]; then return; fi
+    fi
+
+    local item
+    item=$(project_by_domain "$domain")
+    if [ -z "$item" ]; then
+        msg_error "Project '$domain' tidak ditemukan."
+        return 1
+    fi
+
+    local engine
+    local framework
+    local service
+    local active
+    local engine_active
+    local container_id
+
+    engine=$(project_engine_from_item "$item")
+    framework=$(echo "$item" | jq -r '.framework // "native"')
+    service=$(service_name_from_domain "$domain")
+    active=$(echo "$item" | jq -r '.active // true')
+    engine_active=$(engine_state "$engine")
+
+    if [ "$active" == "false" ]; then
+        msg_error "Project '$domain' sedang inactive. Aktifkan dulu project ini."
+        return 1
+    fi
+    if [ "$engine_active" == "false" ]; then
+        msg_error "Engine '$(engine_name "$engine")' sedang non-aktif. Start engine dulu."
+        return 1
+    fi
+
+    container_id=$($COMPOSE_CMD ps -q "$service" 2>/dev/null || true)
+    if [ -z "$container_id" ]; then
+        msg_error "Container service '$service' belum berjalan. Jalankan './kserver start' atau './kserver reload' dulu."
+        return 1
+    fi
+
+    echo -e "\033[1;36m[i] Project  : $domain | $(engine_name "$engine") / $(framework_label "$framework")\033[0m"
+    echo -e "\033[1;36m[i] Workdir  : /var/www/html\033[0m"
+    echo -e "\033[1;36m[i] Contoh   : $(project_cli_hint "$engine" "$framework")\033[0m"
+
+    if [ "$#" -gt 0 ]; then
+        echo -e "\033[1;36m[i] Mode     : Eksekusi perintah\033[0m"
+        $COMPOSE_CMD exec --workdir /var/www/html "$service" bash -lc "$*"
+    else
+        echo -e "\033[1;36m[i] Mode     : Shell interaktif\033[0m"
+        $COMPOSE_CMD exec --workdir /var/www/html -it "$service" bash
+    fi
+}
+
+project_open_ide() {
+    local domain="$1"
+    local ide_choice="$2"
+
+    if [ -z "$domain" ]; then
+        project_list
+        echo ""
+        read -p "Masukkan Domain project yang ingin dibuka (atau Enter untuk batal): " domain
+        if [ -z "$domain" ]; then return; fi
+        if [[ "$domain" == "q" || "$domain" == "Q" ]]; then return; fi
+    fi
+
+    local item
+    item=$(project_by_domain "$domain")
+    if [ -z "$item" ]; then
+        msg_error "Project '$domain' tidak ditemukan."
+        return 1
+    fi
+
+    local project_path
+    local workdir
+    workdir=$(echo "$item" | jq -r '.workdir // empty')
+    project_path="${ABS_PATH}/${workdir}"
+
+    if [ ! -d "$project_path" ]; then
+        msg_error "Folder project '$project_path' tidak ditemukan."
+        return 1
+    fi
+
+    local selected_ide="$ide_choice"
+    if [ -z "$selected_ide" ]; then
+        selected_ide=$(project_pick_ide) || return 1
+    fi
+
+    if ! ide_launch_project "$selected_ide" "$project_path"; then
+        msg_error "Gagal membuka project '$domain' dengan IDE '$selected_ide'."
+        return 1
+    fi
+
+    echo -e "\033[1;32m[✔] Project '$domain' dibuka dengan IDE '$selected_ide'.\033[0m"
+}
+
+project_open_browser() {
+    local domain="$1"
+
+    if [ -z "$domain" ]; then
+        project_list
+        echo ""
+        read -p "Masukkan Domain project yang ingin dibuka di browser (atau Enter untuk batal): " domain
+        if [ -z "$domain" ]; then return; fi
+        if [[ "$domain" == "q" || "$domain" == "Q" ]]; then return; fi
+    fi
+
+    local item
+    item=$(project_by_domain "$domain")
+    if [ -z "$item" ]; then
+        msg_error "Project '$domain' tidak ditemukan."
+        return 1
+    fi
+
+    local route_url
+    route_url=$(project_browser_url "$domain")
+
+    if ! open_default_browser "$route_url"; then
+        msg_error "Gagal membuka browser default untuk '$route_url'."
+        return 1
+    fi
+
+    echo -e "\033[1;32m[✔] Browser default dibuka untuk project '$domain'.\033[0m"
+    echo -e "\033[1;36m[i] URL : $route_url\033[0m"
+}
+
+ide_list() {
+    local found=false
+
+    while IFS='|' read -r id label kind detect launcher; do
+        [ -z "$id" ] && continue
+        if ide_is_installed "$kind" "$detect"; then
+            found=true
+            echo "$label [$id] - Terpasang"
+        fi
+    done <<EOF
+$(ide_catalog)
+EOF
+
+    if [ "$found" == "false" ]; then
+        echo "Tidak ada IDE terdeteksi."
+    fi
+}
+
+project_add() {
+    local w=$(get_width)
+    clear
+    draw_header "$w" "\033[1;36mTAMBAH PROJECT BARU\033[0m"
+    draw_footer "$w"
+    echo ""
+    
+    read -p "Masukkan Domain (contoh: myapp.local): " NEW_DOMAIN
+    if [ -z "$NEW_DOMAIN" ]; then msg_error "Dibatalkan."; return; fi
+    
+    echo -e "\nPilih Engine:"
+    select ENGINE in "${SUPPORTED_ENGINES[@]}"; do
         if [ -n "$ENGINE" ]; then break; fi
     done
+
+    PROJECT_FRAMEWORK=""
+    if ! select_project_framework "$ENGINE"; then
+        return
+    fi
+    local FRAMEWORK="$PROJECT_FRAMEWORK"
+    local DEFAULT_PORT
+    DEFAULT_PORT=$(default_port_for_framework "$ENGINE:$FRAMEWORK")
     
-    read -p "$(echo -e ${C_PRIMARY}"[?] Project Folder Name        : "${RESET})" FOLDER_NAME
-    read -p "$(echo -e ${C_PRIMARY}"[?] Local Port (e.g., 8005)    : "${RESET})" NEW_PORT
+    read -p "Masukkan Folder Project (contoh: myapp): " FOLDER_NAME
+    if [ -z "$FOLDER_NAME" ]; then msg_error "Dibatalkan."; return; fi
+    read -p "Masukkan Port Lokal [$DEFAULT_PORT]: " NEW_PORT
+    if [ -z "$NEW_PORT" ]; then NEW_PORT="$DEFAULT_PORT"; fi
+    if ! [[ "$NEW_PORT" =~ ^[0-9]+$ ]]; then
+        msg_error "Port harus berupa angka."
+        return
+    fi
     
     local WORKDIR="www_workdir/$ENGINE/$FOLDER_NAME"
-    mkdir -p "$WORKDIR"
-    msg_success "Created workspace directory: $WORKDIR"
+    local PROJECT_DIR="${ABS_PATH}/$WORKDIR"
+    if [ -d "$PROJECT_DIR" ] && [ -n "$(find "$PROJECT_DIR" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+        msg_error "Folder '$WORKDIR' sudah ada dan tidak kosong."
+        return
+    fi
+
+    if ! generate_project_template "$ENGINE" "$FRAMEWORK" "$PROJECT_DIR" "$NEW_PORT" "$NEW_DOMAIN"; then
+        msg_error "Generator project gagal untuk $(engine_name "$ENGINE") / $(framework_label "$FRAMEWORK")."
+        return
+    fi
+    local START_COMMAND
+    START_COMMAND=$(start_command_for_project "$ENGINE" "$FRAMEWORK" "$NEW_PORT")
     
     local tmp=$(mktemp)
-    jq --arg d "$NEW_DOMAIN" --arg w "$WORKDIR" --argjson p "$NEW_PORT" \
-       '.nginx.host += [{"domain": $d, "workdir": $w, "local_port": $p, "active": true}]' $CONFIG_FILE > "$tmp" && mv "$tmp" $CONFIG_FILE
+    jq --arg d "$NEW_DOMAIN" \
+       --arg w "$WORKDIR" \
+       --arg e "$ENGINE" \
+       --arg f "$FRAMEWORK" \
+       --arg c "$START_COMMAND" \
+       --argjson p "$NEW_PORT" \
+       '.nginx.host += [{"domain": $d, "workdir": $w, "engine": $e, "framework": $f, "start_command": $c, "local_port": $p, "active": true}]' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
     sync_config_file
     
-    msg_success "Project '$NEW_DOMAIN' added to configuration."
+    echo ""
+    msg_success "Project '$NEW_DOMAIN' berhasil dibuat dengan $(engine_name "$ENGINE") / $(framework_label "$FRAMEWORK")."
     generate_compose
-    msg_info "Applying changes to Docker (auto-starting new container)..."
-    docker compose up -d --remove-orphans
+    $COMPOSE_CMD up -d --remove-orphans
     prompt_sync_hosts
-    pause
 }
 
-function toggle_project() {
-    print_header
-    echo -e "${BOLD}🔄 Toggle Project Status${RESET}\n"
-    list_projects_quiet
-    read -p "$(echo -e ${C_PRIMARY}"[?] Enter Domain to toggle (or Enter to cancel): "${RESET})" TOGGLE_DOMAIN
-    
+project_toggle() {
+    local w=$(get_width)
+    project_list
+    echo ""
+    read -p "Masukkan Domain yang ingin di-toggle (atau Enter untuk batal): " TOGGLE_DOMAIN
     if [ -z "$TOGGLE_DOMAIN" ]; then return; fi
     
-    local EXISTS=$(jq --arg d "$TOGGLE_DOMAIN" '.nginx.host[] | select(.domain == $d)' $CONFIG_FILE)
+    local EXISTS=$(jq --arg d "$TOGGLE_DOMAIN" '.nginx.host[] | select(.domain == $d)' "$CONFIG_FILE")
     if [ -z "$EXISTS" ]; then
-        msg_error "Project '$TOGGLE_DOMAIN' not found."
-        pause; return
+        msg_error "Project '$TOGGLE_DOMAIN' tidak ditemukan."
+        return
     fi
     
     local tmp=$(mktemp)
@@ -261,98 +1919,453 @@ function toggle_project() {
         .nginx.host |= map(if .domain == $d then 
             .active = (if .active == false then true else false end) 
         else . end)
-    ' $CONFIG_FILE > "$tmp" && mv "$tmp" $CONFIG_FILE
+    ' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
     sync_config_file
     
-    local CURRENT_STATUS=$(jq -r --arg d "$TOGGLE_DOMAIN" '.nginx.host[] | select(.domain == $d) | if .active == false then "Inactive" else "Active" end' $CONFIG_FILE)
-    
-    msg_success "Project '$TOGGLE_DOMAIN' is now ${BOLD}${CURRENT_STATUS}${RESET}."
+    local CURRENT_STATUS=$(jq -r --arg d "$TOGGLE_DOMAIN" '.nginx.host[] | select(.domain == $d) | if .active == false then "Nonaktif" else "Aktif" end' "$CONFIG_FILE")
+    echo ""
+    msg_success "Status '$TOGGLE_DOMAIN' sekarang: $CURRENT_STATUS"
     generate_compose
-    msg_info "Syncing containers state..."
-    docker compose up -d --remove-orphans
+    $COMPOSE_CMD up -d --remove-orphans
     prompt_sync_hosts
-    pause
 }
 
-function delete_project() {
-    print_header
-    echo -e "${BOLD}🗑️  Delete Project${RESET}\n"
-    list_projects_quiet
-    read -p "$(echo -e ${C_ERROR}"[?] Enter Domain to delete (or Enter to cancel): "${RESET})" DEL_DOMAIN
-    
+project_delete() {
+    local w=$(get_width)
+    project_list
+    echo ""
+    read -p "Masukkan Domain yang ingin Dihapus (atau Enter untuk batal): " DEL_DOMAIN
     if [ -z "$DEL_DOMAIN" ]; then return; fi
     
-    local EXISTS=$(jq --arg d "$DEL_DOMAIN" '.nginx.host[] | select(.domain == $d)' $CONFIG_FILE)
+    local EXISTS=$(jq --arg d "$DEL_DOMAIN" '.nginx.host[] | select(.domain == $d)' "$CONFIG_FILE")
     if [ -z "$EXISTS" ]; then
-        msg_error "Project '$DEL_DOMAIN' not found."
-        pause; return
+        msg_error "Project '$DEL_DOMAIN' tidak ditemukan."
+        return
     fi
     
-    local WORKDIR=$(echo $EXISTS | jq -r '.workdir')
+    local WORKDIR=$(echo "$EXISTS" | jq -r '.workdir')
     local tmp=$(mktemp)
-    jq --arg d "$DEL_DOMAIN" 'del(.nginx.host[] | select(.domain == $d))' $CONFIG_FILE > "$tmp" && mv "$tmp" $CONFIG_FILE
+    jq --arg d "$DEL_DOMAIN" 'del(.nginx.host[] | select(.domain == $d))' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
     sync_config_file
     
-    msg_success "Removed '$DEL_DOMAIN' from configuration."
-    
-    read -p "$(echo -e ${C_WARN}"[?] Delete the workspace folder '$WORKDIR'? (y/N): "${RESET})" DEL_DIR
+    echo ""
+    msg_success "Konfigurasi '$DEL_DOMAIN' berhasil dihapus."
+    read -p "Apakah Anda ingin menghapus folder source code '$WORKDIR'? (y/N): " DEL_DIR
     if [[ "$DEL_DIR" =~ ^[Yy]$ ]]; then
-        rm -rf "$WORKDIR"
-        msg_success "Folder deleted."
-    else
-        msg_info "Folder kept."
+        rm -rf "${ABS_PATH}/$WORKDIR"
+        msg_success "Folder terhapus."
     fi
     
     generate_compose
-    msg_info "Removing container..."
-    docker compose up -d --remove-orphans
+    $COMPOSE_CMD up -d --remove-orphans
     prompt_sync_hosts
-    pause
 }
 
-function reload_config() {
-    print_header
-    echo -e "${BOLD}⚙️  Reload & Apply Configuration${RESET}\n"
-    generate_compose
-    msg_info "Updating Docker Compose setup..."
-    docker compose up -d --remove-orphans
-    msg_success "Configuration fully applied."
-    prompt_sync_hosts
-    pause
-}
 
-# --- Main TUI Loop ---
-while true; do
-    print_header
-    print_status_bar
+# ==============================================================================
+# 2.5 ENGINE MANAGEMENT
+# ==============================================================================
+
+engine_manage() {
+    local w=$(get_width)
     
-    echo -e "  ${BOLD}Environment Operations${RESET}"
-    echo -e "  ${C_PRIMARY}1.${RESET} ▶ Start Environment"
-    echo -e "  ${C_PRIMARY}2.${RESET} ⏹ Stop Environment"
-    echo ""
-    echo -e "  ${BOLD}Project Management${RESET}"
-    echo -e "  ${C_PRIMARY}3.${RESET} 📋 List Projects"
-    echo -e "  ${C_PRIMARY}4.${RESET} ➕ Add New Project"
-    echo -e "  ${C_PRIMARY}5.${RESET} 🔄 Toggle Project Status"
-    echo -e "  ${C_PRIMARY}6.${RESET} 🗑️  Delete Project"
-    echo ""
-    echo -e "  ${BOLD}System${RESET}"
-    echo -e "  ${C_PRIMARY}7.${RESET} ⚙️  Reload & Apply Configuration"
-    echo -e "  ${C_PRIMARY}8.${RESET} 🌐 Sync Local Domains (/etc/hosts)"
-    echo -e "  ${C_PRIMARY}9.${RESET} 🚪 Exit"
-    echo ""
-    read -p "$(echo -e ${BOLD}"  Select an option [1-9] ❯ "${RESET})" OPTION
+    ensure_engines_config
 
-    case $OPTION in
-        1) start_env ;;
-        2) stop_env ;;
-        3) list_projects ;;
-        4) add_project ;;
-        5) toggle_project ;;
-        6) delete_project ;;
-        7) reload_config ;;
-        8) print_header; sync_hosts; pause ;;
-        9) clear; exit 0 ;;
-        *) msg_error "Invalid option."; pause ;;
-    esac
-done
+    while true; do
+        clear
+        draw_header "$w" "\033[1;36mMANAJEMEN ENGINE\033[0m"
+        draw_sep "$w"
+        
+        local i=1
+        for eng in "${SUPPORTED_ENGINES[@]}"; do
+            local state=$(engine_state "$eng")
+            local eng_upper=$(engine_name "$eng")
+            local lang=$(engine_language "$eng")
+            if [ "$state" == "true" ]; then
+                draw_row "$w" "  [\033[1;36m$i\033[0m] \033[1;32m●\033[0m \033[1;37m$(printf "%-10s" "$eng_upper")\033[0m $(printf "%-20s" "$lang") : \033[32mAktif\033[0m"
+            else
+                draw_row "$w" "  [\033[1;36m$i\033[0m] \033[1;31m○\033[0m \033[1;37m$(printf "%-10s" "$eng_upper")\033[0m $(printf "%-20s" "$lang") : \033[31mNonaktif\033[0m"
+            fi
+            ((i++))
+        done
+        
+        draw_sep "$w"
+        draw_row "$w" "  [\033[1;30mq\033[0m] Kembali ke Menu Utama"
+        draw_footer "$w"
+        
+        if ! read -n 1 -s eng_choice; then
+            break
+        fi
+        
+        if [[ "$eng_choice" == "q" || "$eng_choice" == "Q" ]]; then
+            break
+        elif [[ "$eng_choice" -ge 1 && "$eng_choice" -le ${#SUPPORTED_ENGINES[@]} ]]; then
+            local target_eng="${SUPPORTED_ENGINES[$((eng_choice-1))]}"
+            echo ""
+            toggle_engine_state "$target_eng"
+            echo ""
+            pause_for_continue
+        fi
+    done
+}
+
+# ==============================================================================
+# 3. INTERACTIVE TUI MODE
+# ==============================================================================
+
+interactive_mode() {
+    while true; do
+        clear
+        local w=$(get_width)
+        draw_main_header "$w"
+        
+        # Docker status
+        local docker_status="\033[1;31mSTOPPED\033[0m"
+        if docker compose ps -q reverse-proxy >/dev/null 2>&1; then
+            if [ -n "$(docker compose ps -q reverse-proxy)" ]; then
+                docker_status="\033[1;32mRUNNING\033[0m"
+            fi
+        fi
+        
+        ensure_engines_config
+        local active_count=$(jq '[.nginx.host[] | select(.active != false)] | length' "$CONFIG_FILE" 2>/dev/null || echo "0")
+        local runnable_count=$(jq '
+            . as $root |
+            [.nginx.host[]? |
+                select(.active != false) |
+                (.engine // ((.workdir // "") | split("/")[1]) // "unknown") as $engine |
+                select((if (($root.engines // {}) | has($engine)) then $root.engines[$engine] else true end) != false)
+            ] | length
+        ' "$CONFIG_FILE" 2>/dev/null || echo "0")
+        local total_count=$(jq '.nginx.host | length' "$CONFIG_FILE" 2>/dev/null || echo "0")
+        local ide_count
+        local browser_count
+        local engine_summary
+        ide_count=$(installed_ide_count)
+        browser_count=$(installed_browser_count)
+        engine_summary=$(project_engine_summary)
+
+        draw_row "$w" "Status Engine  : $docker_status"
+        draw_row "$w" "Total Project  : \033[1;36m$active_count\033[0m aktif / $total_count total"
+        draw_row "$w" "Project Siap   : \033[1;32m$runnable_count\033[0m aktif dengan engine aktif"
+        draw_row "$w" "IDE Tersedia   : $ide_count"
+        draw_row "$w" "Browser Launcher: $browser_count"
+        if [ -n "$engine_summary" ]; then
+            draw_row "$w" "Per Engine     : $engine_summary"
+        fi
+        draw_active_engines "$w" true
+        draw_sep "$w"
+        
+        draw_row "$w" "\033[1;34mMenu Utama:\033[0m"
+        draw_row "$w" "  \033[1;36mEnvironment\033[0m"
+        menu_three_cols "$w" "[1] Jalankan Environment" "[2] Hentikan Environment" "[3] Terapkan Konfigurasi"
+        draw_row "$w" "  \033[1;36mProject\033[0m"
+        menu_three_cols "$w" "[4] Daftar Project" "[5] Detail Project" "[6] Tambah Project"
+        menu_three_cols "$w" "[7] Toggle Aktif/Nonaktif" "[8] Hapus Project" ""
+        draw_row "$w" "  \033[1;36mAksi Project\033[0m"
+        menu_three_cols "$w" "[c] CLI Project" "[o] Buka Project di IDE" "[b] Buka Project di Browser"
+        draw_row "$w" "  \033[1;36mSystem Tools\033[0m"
+        menu_three_cols "$w" "[s] Sync /etc/hosts" "[e] Manajemen Engine" "[q] Keluar"
+        draw_footer "$w"
+        
+        if ! read -n 1 -s choice; then
+            break
+        fi
+        
+        case "$choice" in
+            q|Q)
+                echo "Keluar dari KServer Manager."
+                break
+                ;;
+            1)
+                env_start
+                echo ""
+                pause_for_continue
+                ;;
+            2)
+                env_stop
+                echo ""
+                pause_for_continue
+                ;;
+            3)
+                env_reload
+                prompt_sync_hosts
+                echo ""
+                pause_for_continue
+                ;;
+            4)
+                project_list_browser
+                ;;
+            5)
+                project_detail
+                echo ""
+                pause_for_continue
+                ;;
+            6)
+                project_add
+                echo ""
+                pause_for_continue
+                ;;
+            7)
+                project_toggle
+                echo ""
+                pause_for_continue
+                ;;
+            8)
+                project_delete
+                echo ""
+                pause_for_continue
+                ;;
+            c|C)
+                project_cli
+                echo ""
+                pause_for_continue
+                ;;
+            o|O)
+                project_open_ide
+                echo ""
+                pause_for_continue
+                ;;
+            b|B)
+                project_open_browser
+                echo ""
+                pause_for_continue
+                ;;
+            s|S)
+                echo ""
+                sync_hosts
+                echo ""
+                pause_for_continue
+                ;;
+            e|E)
+                engine_manage
+                ;;
+            *)
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 4. STANDARD CLI RUNNER & USAGE
+# ==============================================================================
+usage() {
+    echo "Usage: $0 [OPTION] [ARGS...]"
+    echo "Manajer Dynamic Development Environment Kreabox."
+    echo ""
+    echo "Options:"
+    echo "  start     Menjalankan docker environment"
+    echo "  stop      Menghentikan docker environment"
+    echo "  list      Menampilkan daftar project"
+    echo "  detail    Menampilkan detail project: kserver detail <domain>"
+    echo "  cli       Masuk CLI project: kserver cli <domain> [command...]"
+    echo "  ide       Buka project di IDE: kserver ide <domain> [ide]"
+    echo "  browse    Buka project di browser default: kserver browse <domain>"
+    echo "  add       Menambah project baru: kserver add <domain> <engine> <folder> <port> [framework]"
+    echo "  toggle    Toggle aktif/non-aktif project: kserver toggle <domain>"
+    echo "  delete    Menghapus project: kserver delete <domain> [--rm-folder]"
+    echo "  reload    Terapkan ulang konfigurasi compose"
+    echo "  generate  Generate docker-compose.yml tanpa menjalankan Docker"
+    echo "  sync      Mensinkronkan entri /etc/hosts"
+    echo "  engine    Kelola engine: kserver engine <list|start|stop|toggle> [engine]"
+    echo "  help      Menampilkan pesan bantuan ini"
+    echo ""
+    echo "Jalankan skrip ini tanpa argumen untuk masuk ke Interactive TUI Mode."
+    echo ""
+}
+
+# ==============================================================================
+# 5. ENTRYPOINT ROUTER
+# ==============================================================================
+ACTION="$1"
+
+if [ -z "$ACTION" ]; then
+    interactive_mode
+    exit 0
+fi
+
+case "$ACTION" in
+    start)
+        env_start
+        ;;
+    stop)
+        env_stop
+        ;;
+    list)
+        project_list
+        ;;
+    detail)
+        DETAIL_DOMAIN="$2"
+        if [ -z "$DETAIL_DOMAIN" ]; then
+            echo "Usage: kserver detail <domain>"
+            exit 1
+        fi
+        project_detail "$DETAIL_DOMAIN" || exit $?
+        ;;
+    cli|shell)
+        CLI_DOMAIN="$2"
+        if [ -z "$CLI_DOMAIN" ]; then
+            echo "Usage: kserver cli <domain> [command...]"
+            exit 1
+        fi
+        shift 2
+        project_cli "$CLI_DOMAIN" "$@" || exit $?
+        ;;
+    browse|browser|web)
+        BROWSER_DOMAIN="$2"
+        if [ -z "$BROWSER_DOMAIN" ]; then
+            echo "Usage: kserver browse <domain>"
+            exit 1
+        fi
+        project_open_browser "$BROWSER_DOMAIN" || exit $?
+        ;;
+    ide|open)
+        IDE_DOMAIN="$2"
+        IDE_NAME="$3"
+        if [ "$IDE_DOMAIN" = "list" ]; then
+            ide_list
+            exit 0
+        fi
+        if [ -z "$IDE_DOMAIN" ]; then
+            project_open_ide
+            exit $?
+        fi
+        project_open_ide "$IDE_DOMAIN" "$IDE_NAME" || exit $?
+        ;;
+    add)
+        NEW_DOMAIN="$2"
+        ENGINE="$3"
+        FOLDER_NAME="$4"
+        NEW_PORT="$5"
+        FRAMEWORK="${6:-$(default_framework_for_engine "$ENGINE")}"
+        if [ -z "$NEW_DOMAIN" ] || [ -z "$ENGINE" ] || [ -z "$FOLDER_NAME" ] || [ -z "$NEW_PORT" ]; then
+            echo "Usage: kserver add <domain> <engine> <folder> <port> [framework]"
+            exit 1
+        fi
+        if ! is_supported_engine "$ENGINE"; then
+            msg_error "Engine '$ENGINE' tidak didukung."
+            exit 1
+        fi
+        if ! is_supported_framework "$ENGINE" "$FRAMEWORK"; then
+            msg_error "Framework '$FRAMEWORK' tidak didukung untuk engine '$ENGINE'."
+            exit 1
+        fi
+        if ! [[ "$NEW_PORT" =~ ^[0-9]+$ ]]; then
+            msg_error "Port harus berupa angka."
+            exit 1
+        fi
+        WORKDIR="www_workdir/$ENGINE/$FOLDER_NAME"
+        PROJECT_DIR="${ABS_PATH}/$WORKDIR"
+        if [ -d "$PROJECT_DIR" ] && [ -n "$(find "$PROJECT_DIR" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+            msg_error "Folder '$WORKDIR' sudah ada dan tidak kosong."
+            exit 1
+        fi
+        if ! generate_project_template "$ENGINE" "$FRAMEWORK" "$PROJECT_DIR" "$NEW_PORT" "$NEW_DOMAIN"; then
+            msg_error "Generator project gagal untuk $(engine_name "$ENGINE") / $(framework_label "$FRAMEWORK")."
+            exit 1
+        fi
+        START_COMMAND=$(start_command_for_project "$ENGINE" "$FRAMEWORK" "$NEW_PORT")
+        jq --arg d "$NEW_DOMAIN" \
+           --arg w "$WORKDIR" \
+           --arg e "$ENGINE" \
+           --arg f "$FRAMEWORK" \
+           --arg c "$START_COMMAND" \
+           --argjson p "$NEW_PORT" \
+           '.nginx.host += [{"domain": $d, "workdir": $w, "engine": $e, "framework": $f, "start_command": $c, "local_port": $p, "active": true}]' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+        sync_config_file
+        msg_success "Project '$NEW_DOMAIN' ditambahkan dengan $(engine_name "$ENGINE") / $(framework_label "$FRAMEWORK")."
+        generate_compose
+        $COMPOSE_CMD up -d --remove-orphans
+        ;;
+    toggle)
+        TOGGLE_DOMAIN="$2"
+        if [ -z "$TOGGLE_DOMAIN" ]; then
+            echo "Usage: kserver toggle <domain>"
+            exit 1
+        fi
+        jq --arg d "$TOGGLE_DOMAIN" '
+            .nginx.host |= map(if .domain == $d then 
+                .active = (if .active == false then true else false end) 
+            else . end)
+        ' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+        sync_config_file
+        generate_compose
+        $COMPOSE_CMD up -d --remove-orphans
+        msg_success "Project '$TOGGLE_DOMAIN' status ditoggle."
+        ;;
+    delete)
+        DEL_DOMAIN="$2"
+        if [ -z "$DEL_DOMAIN" ]; then
+            echo "Usage: kserver delete <domain> [--rm-folder]"
+            exit 1
+        fi
+        EXISTS=$(jq --arg d "$DEL_DOMAIN" '.nginx.host[] | select(.domain == $d)' "$CONFIG_FILE")
+        if [ -n "$EXISTS" ]; then
+            WORKDIR=$(echo "$EXISTS" | jq -r '.workdir')
+            jq --arg d "$DEL_DOMAIN" 'del(.nginx.host[] | select(.domain == $d))' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+            sync_config_file
+            msg_success "Project '$DEL_DOMAIN' konfigurasi dihapus."
+            if [ "$3" == "--rm-folder" ]; then
+                rm -rf "${ABS_PATH}/$WORKDIR"
+                msg_success "Folder '$WORKDIR' dihapus."
+            fi
+            generate_compose
+            $COMPOSE_CMD up -d --remove-orphans
+        else
+            msg_error "Project '$DEL_DOMAIN' tidak ditemukan."
+        fi
+        ;;
+    reload)
+        env_reload
+        ;;
+    generate|compose)
+        generate_compose
+        ;;
+    sync)
+        sync_hosts
+        ;;
+    engine)
+        ENGINE_ACTION="$2"
+        ENGINE_NAME="$3"
+        case "$ENGINE_ACTION" in
+            list|"")
+                engine_list
+                ;;
+            start)
+                if [ -z "$ENGINE_NAME" ]; then
+                    echo "Usage: kserver engine start <engine>"
+                    exit 1
+                fi
+                apply_engine_state "$ENGINE_NAME" true || exit $?
+                ;;
+            stop)
+                if [ -z "$ENGINE_NAME" ]; then
+                    echo "Usage: kserver engine stop <engine>"
+                    exit 1
+                fi
+                apply_engine_state "$ENGINE_NAME" false || exit $?
+                ;;
+            toggle)
+                if [ -z "$ENGINE_NAME" ]; then
+                    echo "Usage: kserver engine toggle <engine>"
+                    exit 1
+                fi
+                toggle_engine_state "$ENGINE_NAME" || exit $?
+                ;;
+            *)
+                echo "Usage: kserver engine <list|start|stop|toggle> [engine]"
+                exit 1
+                ;;
+        esac
+        ;;
+    help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+
+exit 0

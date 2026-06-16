@@ -1,0 +1,125 @@
+{
+  "engines": {
+    "node": {
+      "default": "nestjs",
+      "frameworks": [
+        {
+          "id": "nestjs",
+          "label": "NestJS",
+          "port": 3000,
+          "start_command": "sh -c 'npm install && npm run dev'"
+        },
+        {
+          "id": "nextjs",
+          "label": "Next.js",
+          "port": 3000,
+          "start_command": "sh -c 'npm install && npm run dev'"
+        },
+        {
+          "id": "vite",
+          "label": "Vite",
+          "port": 5173,
+          "start_command": "sh -c 'npm install && npm run dev'"
+        },
+        {
+          "id": "express",
+          "label": "Express",
+          "port": 3000,
+          "start_command": "sh -c 'npm install && npm run dev'"
+        }
+      ]
+    },
+    "php": {
+      "default": "laravel",
+      "frameworks": [
+        {
+          "id": "laravel",
+          "label": "Laravel",
+          "port": 80,
+          "start_command": "sh -c 'composer install && (php artisan key:generate --force --ansi || true) && php artisan serve --host=0.0.0.0 --port=80'"
+        },
+        {
+          "id": "slim",
+          "label": "Slim",
+          "port": 80,
+          "start_command": "sh -c 'composer install && apache2-foreground'"
+        },
+        {
+          "id": "codeigniter",
+          "label": "CodeIgniter",
+          "port": 80,
+          "start_command": "sh -c 'composer install && php spark serve --host 0.0.0.0 --port 80'"
+        },
+        {
+          "id": "native",
+          "label": "Native",
+          "port": 80,
+          "start_command": ""
+        }
+      ]
+    },
+    "golang": {
+      "default": "nethttp",
+      "frameworks": [
+        {
+          "id": "nethttp",
+          "label": "net/http",
+          "port": 8080,
+          "start_command": "sh -c 'go mod download && go run .'"
+        },
+        {
+          "id": "gin",
+          "label": "Gin",
+          "port": 8080,
+          "start_command": "sh -c 'go mod download && go run .'"
+        }
+      ]
+    },
+    "python": {
+      "default": "django",
+      "frameworks": [
+        {
+          "id": "django",
+          "label": "Django",
+          "port": 8000,
+          "start_command": "sh -c 'pip install -r requirements.txt && python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:__PORT__'"
+        },
+        {
+          "id": "flask",
+          "label": "Flask",
+          "port": 8000,
+          "start_command": "sh -c 'pip install -r requirements.txt && flask --app app run --host 0.0.0.0 --port __PORT__'"
+        },
+        {
+          "id": "fastapi",
+          "label": "FastAPI",
+          "port": 8000,
+          "start_command": "sh -c 'pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port __PORT__'"
+        },
+        {
+          "id": "native",
+          "label": "Native",
+          "port": 8000,
+          "start_command": "python app.py"
+        }
+      ]
+    },
+    "spring": {
+      "default": "springboot",
+      "frameworks": [
+        {
+          "id": "springboot",
+          "label": "Spring Boot",
+          "port": 8080,
+          "start_command": "mvn spring-boot:run"
+        },
+        {
+          "id": "jakartaee",
+          "label": "Jakarta EE",
+          "port": 8080,
+          "start_command": "mvn org.eclipse.jetty.ee10:jetty-ee10-maven-plugin:12.0.7:run -Djetty.http.host=0.0.0.0 -Djetty.http.port=__PORT__"
+        }
+      ]
+    }
+  }
+}

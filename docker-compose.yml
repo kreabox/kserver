@@ -1,5 +1,4 @@
 services:
-  # --- Reverse Proxy ---
   reverse-proxy:
     image: traefik:v2.10
     container_name: dev-proxy
@@ -7,58 +6,70 @@ services:
       - "--api.insecure=true"
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
-      - "--providers.file.directory=/etc/traefik/dynamic"
-      - "--providers.file.watch=true"
       - "--entrypoints.web.address=:80"
     ports:
       - "80:80"
-      - "8080:8080" # Traefik Dashboard
+      - "8080:8080"
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
-      - "./services/traefix:/etc/traefik/dynamic"
     networks:
       - dev_network
 
-  # --- Engine: PHP ---
-  engine-php:
-    build:
-      context: ./engines/php
-    container_name: engine-php
+  app-test_local:
+    build: ./engines/python
+    container_name: app-test_local
+    working_dir: /var/www/html
+    init: true
+    environment:
+      KREABOX_DOMAIN: "test.local"
+      KREABOX_ENGINE: "python"
+      KREABOX_FRAMEWORK: "native"
+      KREABOX_PORT: "8001"
+      PORT: "8001"
+      HOST: "0.0.0.0"
+      PYTHONUNBUFFERED: "1"
+      PIP_CACHE_DIR: "/root/.cache/pip"
     volumes:
-      - ./www_workdir/php:/var/www/html
+      - ./www_workdir/python/test_app:/var/www/html
+      - kserver_test_local_pip:/root/.cache/pip
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.php.rule=Host(`test1.local`)"
-      - "traefik.http.services.php.loadbalancer.server.port=80" # Apache default
+      - "traefik.http.routers.test_local.rule=Host(`test.local`)"
+      - "traefik.http.services.test_local.loadbalancer.server.port=8001"
     networks:
       - dev_network
-
-  # --- Engine: Node ---
-  engine-node:
-    build:
-      context: ./engines/node
-    container_name: engine-node
-    command: tail -f /dev/null # Keeps container alive so we can exec into it
-    volumes:
-      - ./www_workdir/node:/var/www/html
-    networks:
-      - dev_network
-
-  # --- Engine: Golang ---
-  engine-golang:
-    build:
-      context: ./engines/golang
-    container_name: engine-golang
     command: tail -f /dev/null
+
+  app-nest_local:
+    build: ./engines/node
+    container_name: app-nest_local
+    working_dir: /var/www/html
+    init: true
+    environment:
+      KREABOX_DOMAIN: "nest.local"
+      KREABOX_ENGINE: "node"
+      KREABOX_FRAMEWORK: "nestjs"
+      KREABOX_PORT: "3000"
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      NODE_ENV: "development"
     volumes:
-      - ./www_workdir/golang:/var/www/html
+      - ./www_workdir/node/kreabox_nest:/var/www/html
+      - kserver_nest_local_node_modules:/var/www/html/node_modules
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.golang.rule=Host(`test2.local`)"
-      - "traefik.http.services.golang.loadbalancer.server.port=8003"
+      - "traefik.http.routers.nest_local.rule=Host(`nest.local`)"
+      - "traefik.http.services.nest_local.loadbalancer.server.port=3000"
     networks:
       - dev_network
+    command: sh -c 'npm install && npm run dev'
 
 networks:
   dev_network:
     driver: bridge
+
+volumes:
+  kserver_nest_local_node_modules:
+    driver: local
+  kserver_test_local_pip:
+    driver: local
